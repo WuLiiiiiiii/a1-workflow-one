@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createA1Scheduler,checkedDelivery} from '../a1-scheduler.js';
 import {startA1Flow} from '../a1-flow.js';
 import {parseA1Intake, prepareA1Batch, readA1Batch, taskFromA1Intake} from '../a1-intake.js';
 
@@ -257,6 +258,22 @@ try {
       resume:(allowFinalPublish=true)=>startA1Flow({browser,tab,casePath,resume:true,allowFinalPublish})};
   }
 
+  const mixed=await scenario('mixed');
+  await writeFile(mixed.casePath,JSON.stringify({a1NodeFlow:{stage:'生成已尝试'}}));
+  await assert.rejects(mixed.start,/节点/);
+  assert.equal(mixed.state.createClicks,0);
+  const quiet=await scenario('verify-only',{deferGeneration:true});
+  const originalFlow=await quiet.start();
+  await originalFlow.generate({submitOnly:true});
+  const old=await saved(quiet.casePath);
+  old.a1Flow.lastGenerationSubmittedAt-=10000;
+  await writeFile(quiet.casePath,JSON.stringify(old));
+  const listening=await quiet.resume();
+  for (const args of [{allowRetry:false},{}]) {
+    assert.equal((await listening.verifyGeneration({...args,timeoutMs:0})).code,'generation_timeout');
+    assert.equal(quiet.state.generateClicks,1);
+  }
+
   const good=await scenario('happy',{deferGeneration:true,initialPrompt:'',inputCrop:true,settingsDelay:350,
     uploadReadyReads:2,generateReadyReads:2});
   const familyAlias=await scenario('family-alias',{});
@@ -398,7 +415,7 @@ try {
   assert.equal(noGenerateClick.state.generateClicks,0);
   assert.equal((await saved(noGenerateClick.casePath)).a1Flow.generationNotInvoked,true);
   noGenerateClick.state.hideGenerate=false;
-  assert.equal((await (await noGenerateClick.resume()).verifyGeneration()).url,original);
+  assert.equal((await (await noGenerateClick.resume()).retryGeneration()).url,original);
   assert.equal(noGenerateClick.state.generateClicks,1);
 
   const pendingRefine=await scenario('reopen-after-refine-timeout',{deferRefinement:true});
@@ -506,6 +523,10 @@ try {
   const line=title=>'| '+columns(title).join(' | ')+' |';
   const source=['流程 1','',line(titles[0]),'| --- | --- | --- |',...titles.slice(1).map(line)].join('\n');
   const attachments=titles.map((_,i)=>join(root,i===0?'image.png':`image (${i}).png`));
+  const malformed=parseA1Intake([line(titles[0]),line('情侣+主题+漏单+图片')].join('\n'),attachments.slice(0,2));
+  assert.equal(malformed.length,2);
+  assert.ok(malformed[1].issues.length);
+  assert.equal(malformed[1].sourceLine,2);
   const rows=parseA1Intake(source,attachments);
   assert.deepEqual(rows.map(row=>row.reference),attachments);
   assert.deepEqual(rows.map(row=>row.inputs.map(slot=>slot.name)),titles.map(()=>['woman','man']));
@@ -536,6 +557,27 @@ try {
   assert.match(parseA1Intake(tsv.join('\t'),attachments)[0].issues[0],/性别和年龄/);
   assert.ok(parseA1Intake(source,attachments.slice(0,4)).every(row=>row.issues.includes('缺少唯一对应的参考图')));
 
+  assert.throws(()=>taskFromA1Intake(rows[3],{files:{woman:files[0].file,man:files[1].file},region:['拉美','巴西']}),/承接国家/);
+  const candidateDir=join(root,'candidates');
+  await writeFile(attachments[0],'fixture');
+  const pair=await prepareA1Batch({caseDir:candidateDir,source:line(titles[0]),attachments:[attachments[0]],variants:{1:2}});
+  const variants=[];
+  for (const c of pair.items[0].candidates) {
+    const mock=site({});
+    const run=await startA1Flow({browser:mock.browser,home:mock.home,casePath:c.casePath,
+      task:{...task,inputs:files.slice(0,2),reference:c.reference,prompt:'第'+c.variant+'套动作'},allowFinalPublish:true});
+    const initial=await run.generate();
+    await run.recordReview({url:initial.url,passed:true,score:80+c.variant});
+    variants.push(run);
+  }
+  await assert.rejects(variants[0].preparePublish(original),/选定方案/);
+  const queue=createA1Scheduler({caseDir:candidateDir});
+  assert.equal((await queue.runNext()).result.variant,2);
+  assert.equal((await queue.plan()).next.action,'refine');
+  await assert.rejects(variants[0].preparePublish(original),/选定方案/);
+  const selectedCover=await variants[1].preparePublish(original);
+  await variants[1].publish(selectedCover.url);
+  assert.equal((await checkedDelivery(candidateDir))[0].prompt,'第2套动作');
   const batch=await prepareA1Batch({caseDir:join(root,'batch'),source,attachments});
   assert.equal(batch.next.index,1);
   const batchItemDir=join(root,'batch','01');
@@ -676,7 +718,7 @@ try {
     videoRun.state.videoUrl=clip.replace('video','round'+round);
     await restoredVideo.verifyGeneration({timeoutMs:0});
   }
-  const selection=await restoredVideo.reviewAndAdvance({url:videoRun.state.videoUrl,passed:false,score:87,reason:'整体退步'});
+  const selection=await restoredVideo.reviewAndAdvance({url:videoRun.state.videoUrl,passed:false,score:87,reason:'整体退步',selectBest:true});
   assert.equal(selection.selectionRequired,true);
   assert.equal(selection.versions.length,4);
   assert.equal(videoRun.state.generateClicks,4);
@@ -701,6 +743,7 @@ try {
   videoRun.state.url=page.draft;
   const begun=await restoredVideo.beginPublishedRevision({reason:'用户要求改进前飞动作'});
   assert.equal(begun.previousDetailUrl,page.detail);
+  assert.equal((await videoRun.resume()).stage,'草稿已绑定');
   const revisionState=(await saved(videoRun.casePath)).a1Flow;
   assert.equal(revisionState.stage,'草稿已绑定');
   assert.equal(revisionState.publishedRevisions[0].snapshot.detailVideo,revisedClip);

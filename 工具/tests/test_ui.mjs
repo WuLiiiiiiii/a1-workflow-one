@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import fs from 'node:fs/promises';
 import {act,readControl,waitUploaded,waitForState,sameCoverResource,createExecutionTrace} from '../a1-ui.js';
 import {createA1Macros} from '../a1-macros.js';
@@ -59,9 +61,9 @@ assert.equal((await waitForState('generation',{timeoutMs:50,intervalMs:1,probe:a
 await assert.rejects(()=>waitForState('detail',{timeoutMs:0,probe:async()=>({ok:false}),snapshot:snap}),e=>e.snapshot.url==='https://a1.art/editor' && e.snapshot.buttons[0]==='生成');
 
 // 上传→首次生成→结果读回的集成假DOM；首点仅一次。
-const uploadDir=await fs.mkdtemp('/tmp/a1-upload-');
+const uploadDir=await fs.mkdtemp(join(tmpdir(),'a1-upload-'));
 try{
- await fs.writeFile(uploadDir+'/input.png','fixture');
+ await fs.writeFile(join(uploadDir,'input.png'),'fixture');
  let src='https://a1cdn.a1.art/previous.png',resultSrc='https://a1cdn.a1.art/old.png',generateClicks=0;
  const imageLoc=read=>({evaluateAll:async fn=>fn([{src:read(),complete:true,naturalWidth:100,naturalHeight:100}])});
  const generateButton={...actionLoc(1,async()=>{
@@ -72,7 +74,7 @@ try{
  const selection={title:'English Title',prompt:'本次完整提示词',size:'9:16',model:'GPT image 2'};
  const observed={...selection,size:'3:4',slots:['baby']};
  const pipeline=createA1Macros({tab:{url:async()=>'https://a1.art/editor',getAXState:async()=>'',playwright:{waitForEvent:async()=>({setFiles:async()=>{src='https://a1cdn.a1.art/upload.png';}})}},
- expectedGeneration:{...selection,inputs:{baby:uploadDir+'/input.png'}},
+ expectedGeneration:{...selection,inputs:{baby:join(uploadDir,'input.png')}},
  ui:{trace:async e=>signals.push(e),upload:()=>actionLoc(1),thumbnail:()=>imageLoc(()=>src),newThumbnail:()=>({}),
   queueCount:async()=>0,generate:()=>generateButton,result:()=>imageLoc(()=>resultSrc),
   readGeneration:async()=>observed}});
@@ -137,7 +139,9 @@ try{
  const earlyClock=realNow();
  try {
   Date.now=()=>earlyClock+10000;
-  assert.equal((await unknown.macro.verifyGeneration()).ok,true);
+  assert.equal((await unknown.macro.verifyGeneration()).ok,false);
+  assert.equal(unknown.state.clicks,1);
+  assert.equal((await unknown.macro.retryGeneration({evidence:'生成历史明确未入队'})).ok,true);
  } finally {
   Date.now=realNow;
  }
@@ -149,11 +153,10 @@ try{
  const silent=await recoveryScenario(oldResult,undefined,{resultTimeoutMs:6000});
  assert.equal((await silent.macro.generateAndVerify({submitOnly:true})).ok,true);
  silent.state.evidence={status:'not_submitted'};
- const silentRetryStarted=Date.now();
- await silent.macro.verifyGeneration();
- assert.ok(Date.now()-silentRetryStarted>=4900,'未确认提交时须等满5秒再补点');
- assert.equal(silent.state.clicks,2,'5秒后结果区仍空白且按钮可用时补点一次');
- assert.equal(silent.state.clicks,2,'单次补点后仍不得重复提交');
+ await silent.macro.verifyGeneration({timeoutMs:0});
+ assert.equal(silent.state.clicks,1);
+ assert.equal((await silent.macro.retryGeneration()).ok,false);
+ assert.equal(silent.state.clicks,1);
 
  const blocked=await recoveryScenario(newResult);
  blocked.state.buttonCount=2;
@@ -167,14 +170,14 @@ try{
   await unknownVideo.macro.generateAndVerify({submitOnly:true});
   Date.now=()=>videoClick+60000;
   await unknownVideo.macro.verifyGeneration();
-  assert.equal(unknownVideo.state.clicks,2);
+  assert.equal(unknownVideo.state.clicks,1);
  } finally {Date.now=realNow;}
 
  const retryDelay=await recoveryScenario(oldResult,undefined,{resultTimeoutMs:6000});
  await retryDelay.macro.generateAndVerify({submitOnly:true});
  retryDelay.state.evidence={status:'not_submitted',evidence:'当前任务明确未提交'};
  const retryStarted=Date.now();
- await retryDelay.macro.verifyGeneration();
+ await retryDelay.macro.retryGeneration({evidence:'原草稿明确未提交'});
  assert.ok(Date.now()-retryStarted>=4900,'未确认提交时须等满5秒再补点');
  assert.equal(retryDelay.state.clicks,2);
 
@@ -189,11 +192,11 @@ try{
  assert.equal((await loadingVideo.macro.verifyGeneration()).生成核验.提交状态,'已提交');
  assert.equal(loadingVideo.state.clicks,1);
  blocked.state.buttonCount=1;
- assert.equal((await blocked.macro.verifyGeneration()).ok,true);
+ assert.equal((await blocked.macro.retryGeneration()).ok,true);
  assert.equal(blocked.state.clicks,1);
 }finally{await fs.rm(uploadDir,{recursive:true,force:true});}
 // 同URL重传新增缩略图：不能白等；生成复用上传成功凭证，不再读上传门禁。
-const sameUrlDir=await fs.mkdtemp('/tmp/a1-same-url-');
+const sameUrlDir=await fs.mkdtemp(join(tmpdir(),'a1-same-url-'));
 try {
  await fs.writeFile(sameUrlDir+'/input.png','fixture');
  let thumbnails=1,thumbnailReads=0,fullReads=0,gates=0,sameResult='https://a1cdn.a1.art/old-result.png';

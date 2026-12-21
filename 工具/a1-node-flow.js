@@ -1,8 +1,9 @@
-import {access, open, readFile, rename, unlink, writeFile} from 'node:fs/promises';
+import {withCaseLock} from './a1-state.js';
+import {access, readFile, rename, writeFile} from 'node:fs/promises';
 import {dirname, isAbsolute, join} from 'node:path';
-import {taskFromA1Intake} from './a1-intake.js';
+import {assertChosen, taskFromA1Intake} from './a1-intake.js';
 import {readControl, sameCoverResource, waitForState} from './a1-ui.js';
-import {prepareVideoComparison, validateVideoReferencePlan, validateVideoReview, readPublishValues} from './a1-video-review.js';
+import {videoIssues, prepareVideoComparison, validateVideoReferencePlan, validateVideoReview, readPublishValues} from './a1-video-review.js';
 import {createA1RunRecords, recordsDirectory} from './a1-run-records.js';
 import {validateA1VideoPrompt} from './a1-prompt.js';
 
@@ -11,7 +12,7 @@ const detailRoute = /^https:\/\/a1\.art\/zh\/([a-z0-9]{5,8})\/?$/;
 const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const visible = locator => locator.filter({visible:true});
 const timeout = {timeout:5000};
-const settle = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 
 function readGraph() {
   const nodes = [...document.querySelectorAll('.react-flow__node')];
@@ -111,9 +112,7 @@ export async function startA1NodeFlow({
   const runRecords = createA1RunRecords(casePath);
 
   async function withCase(name, work) {
-    const lockPath = casePath + '.node-lock';
-    const lock = await open(lockPath, 'wx');
-    try {
+    return withCaseLock(casePath,async()=>{
       const record = await readCase();
       if (record.a1Flow || (record.shortCode && !record.a1NodeFlow)) throw Error('案例已有其他流程或发布记录');
       const state = record.a1NodeFlow;
@@ -134,16 +133,17 @@ export async function startA1NodeFlow({
       }
       const stage=state?.publish && !state.detail ? '发布已尝试' : state?.stage;
       return await runRecords.run(name, stage, ()=>work(state, save, record));
-    } finally {
-      await lock.close();
-      await unlink(lockPath);
-    }
+    });
   }
 
   const initial = await withCase('bindDraft', async (state,save,record) => {
     if (state?.draftUrl) return state;
     if (state && !tab) throw Error('草稿创建状态待核验。找到对应的原编辑页后显式传入 tab');
     const config = state?.task ?? task ?? (record.intake && nodeTaskFromIntake(record.intake,fields));
+    if (record.intake?.issues?.length || (record.intake?.country && config?.region?.[1]!==record.intake.country) ||
+        (record.intake?.reference && config?.reference!==record.intake.reference) ||
+        (record.intake?.video && config?.durationSeconds!==record.intake.video.durationSeconds) ||
+        (record.intake?.size && config?.size!==record.intake.size)) throw Error('节点任务与承接国家、素材、时长或画幅不符');
     if (!config?.title?.trim() || !config.prompt?.trim() || !/^[1-9]\d*:[1-9]\d*$/.test(config.size) ||
         !isAbsolute(config.reference || '') || !Number.isInteger(config.durationSeconds) || config.durationSeconds<1 ||
         !Array.isArray(config.inputs) || config.inputs.length<1 || config.inputs.length>2) {
@@ -413,8 +413,11 @@ export async function startA1NodeFlow({
         else error.message='A1 暂未显示本轮视频资源，请核对原草稿生成历史并继续核验';
         throw error;
       });
+      if (await tab.url()!==state.draftUrl) throw Error('核验时已离开原草稿');
       const {prompt,reason,baseVersionUrl,attemptedAt}=pending;
       const version={...asset,prompt,reason,...(baseVersionUrl && {baseVersionUrl})};
+      const issues=videoIssues(state.task,asset);
+      if (issues.length) version.review={passed:false,issues};
       if (Number.isFinite(attemptedAt)) version.timing={generation:stageTiming(attemptedAt)};
       state.versions.push(version);
       delete state.pendingGeneration;
@@ -472,12 +475,22 @@ export async function startA1NodeFlow({
     });
   }
 
-  async function recordReview({url,checklist,startedAt}) {
+  function checkVersion(task,version,checklist) {
+    // 以本轮对照表实测值为先，缺失时使用播放器读回。
+    const review=validateVideoReview(task.referencePlan,checklist,task,version.url);
+    review.issues.push(...videoIssues(task,version.comparison?.measurements ?? version));
+    review.passed=review.issues.length===0;
+    return review;
+  }
+
+  async function recordReview({url,checklist,startedAt,score}) {
+    if (score!==undefined && (!Number.isFinite(score) || score<0 || score>100)) throw Error('评分须为 0 至 100');
     return withCase('recordReview',async (state,save)=>{
       const version=state.versions.find(candidate=>candidate.url===url);
       if (!version) throw Error('请提供本案例已核验的试拍资源');
-      const result=validateVideoReview(state.task.referencePlan,checklist,state.task,version.url);
+      const result=checkVersion(state.task,version,checklist);
       setReviewResult(version,checklist,result,startedAt);
+      version.review.score=score;
       await save(state);
       if (result.passed) await runRecords.trace({event:'asset_reviewed',passed:true});
       return result;
@@ -505,7 +518,7 @@ export async function startA1NodeFlow({
       if (baseVersionUrl && !history.some(version=>version.url===baseVersionUrl)) {
         throw Error('返工底稿须为本案例已核验的试拍版本');
       }
-      if (state.versions.length>=4) throw Error('已完成初稿和三轮返工');
+      if (prior && state.versions.some(v=>v.prompt===prompt)) throw Error('本轮已试拍过相同提示词，请调整策略或选优');
       const desired=prompt ?? state.task.prompt;
       validateVideoReferencePlan(state.task.referencePlan,state.task);
       validateA1VideoPrompt(desired,state.task.inputs);
@@ -518,16 +531,31 @@ export async function startA1NodeFlow({
       state.stage='生成已尝试';
       await save(state);
       if (reason) await runRecords.trace({event:'rework_requested',reason});
+      if (await tab.url()!==state.draftUrl) throw Error('提交前已离开原草稿');
       await button.click(timeout);
-      await settle(5000);
-      const afterClick=await q.locator('video').evaluateAll(videos=>videos.map(video=>video.currentSrc || video.src).filter(Boolean));
-      const newVideo=afterClick.some(url=>!state.pendingGeneration.before.some(previous=>sameCoverResource(previous,url)));
-      if (!newVideo && await generatingAnimation().count()===0 && await isGenerateReady(button)) {
-        if (await tab.url()!==state.draftUrl) throw Error('当前标签与案例草稿不符');
-        state.pendingGeneration.retryAttemptedAt=Date.now();
-        await save(state);
-        await button.click(timeout);
-      }
+      return {stage:state.stage,draftUrl:state.draftUrl};
+    });
+  }
+
+  async function retryGeneration({evidence}={}) {
+    return withCase('retryGeneration',async(state,save)=>{
+      const pending=state.pendingGeneration;
+      if (!pending || pending.retryAttemptedAt || pending.resourceUrl || !evidence?.trim() ||
+          !Number.isFinite(pending.attemptedAt) || Date.now()-pending.attemptedAt<5000)
+        throw Error('须等待至少 5 秒并确认原草稿本轮未入队，限补点一次');
+      if (await tab.url()!==state.draftUrl) throw Error('当前标签与案例草稿不符');
+      const urls=await q.locator('video').evaluateAll(nodes=>nodes.map(v=>v.currentSrc || v.src).filter(Boolean));
+      const button=generateButton();
+      if (urls.some(url=>!pending.before.some(old=>sameCoverResource(old,url))) ||
+          await generatingAnimation().count() || !await isGenerateReady(button) ||
+          !allInputsReady(state,await readyInputUrls()) ||
+          await q.locator('.textareaContent-JpSX[data-slate-editor]').evaluate(readDescription)!==pending.prompt)
+        throw Error('已有进度或当前输入不符，请先核验原草稿');
+      pending.retryEvidence=evidence.trim();
+      pending.retryAttemptedAt=Date.now();
+      await save(state);
+      if (await tab.url()!==state.draftUrl) throw Error('补点前已离开原草稿');
+      await button.click(timeout);
       return {stage:state.stage,draftUrl:state.draftUrl};
     });
   }
@@ -541,7 +569,8 @@ export async function startA1NodeFlow({
   async function preparePublish(state, asset) {
     if (await tab.url()!==state.draftUrl) throw Error('当前标签与案例草稿不符');
     const {topic,region,audience,theme,topicMode}=state.task;
-    if (!topic?.trim() || !audience?.trim() || !Array.isArray(region) || region.length!==2) {
+    if (!topic?.trim() || !audience?.trim() || !Array.isArray(region) || region.length!==2 ||
+        region.some(value=>!value?.trim())) {
       throw Error('发布缺少选题、受众或两级地区');
     }
     const publishAppButton=publishApp();
@@ -627,6 +656,10 @@ export async function startA1NodeFlow({
       const control=combos.filter({has:q.getByPlaceholder(label,{exact:true})});
       await select(role('textbox',label),value,control);
     }
+    const checked=await values();
+    for (const value of [rating,expectedRegion,topic,...fields.map(([,value])=>value)]) {
+      if (!checked.includes(value)) throw Error('发布前设置已变化：'+value);
+    }
     const cover=await coverLabel().evaluate(label=>{
       const video=label.parentElement.parentElement.parentElement.querySelector('[class*="select_image"] video');
       return video?.readyState>=2 ? video.currentSrc : null;
@@ -648,7 +681,8 @@ export async function startA1NodeFlow({
         return {ok:false};
       }
       const resources=await visible(q.locator('main [class*="float_video_box-"] video')).evaluateAll(readVideos);
-      return {ok:resources.some(video=>sameCoverResource(video.url,state.publish.url)),detailUrl,shortCode};
+      return {ok:resources.some(video=>sameCoverResource(video.url,state.publish.url) &&
+        !videoIssues(state.task,video).length),detailUrl,shortCode};
     }});
     state.detail={detailUrl,shortCode,publishedVerifiedAt:state.detail?.publishedVerifiedAt ?? Date.now()};
     state.stage='详情已核验';
@@ -660,35 +694,48 @@ export async function startA1NodeFlow({
 
   async function publish({url,checklist,startedAt,timeoutMs=15000}={}) {
     if (!allowFinalPublish) throw Error('当前任务停在草稿阶段');
-    return withCase('publish',async (state,save)=>{
+    return withCase('publish',async (state,save,record)=>{
+      if (await tab.url()!==state.draftUrl) throw Error('当前标签与案例草稿不符');
       if (state.publish || state.detail) throw Error('本案例已有发布记录，请调用 verifyDetail');
       const version=typeof url==='string' && state.versions.find(candidate=>sameCoverResource(url,candidate.url));
       if (state.pendingGeneration || !version) throw Error('请提供选中的已核验成片');
-      const review=validateVideoReview(state.task.referencePlan,checklist,state.task,version.url);
+      await assertChosen(record,state.draftUrl,version.url);
+      const review=checkVersion(state.task,version,checklist);
       if (!review.passed) throw Error('成片有未验收项目：'+review.issues.join('、'));
       await runRecords.trace({event:'asset_reviewed',passed:true});
+      const score=version.review?.score;
       setReviewResult(version,checklist,review,startedAt);
+      version.review.score=score;
       const finalPanel=visible(q.locator('.viewContainer-TIk6')).filter({
         has:q.getByRole('heading',{name:'标题',exact:true}),
       });
       const finalButton=visible(finalPanel.getByRole('button',{name:'发布',exact:true}));
-      if (!await finalButton.isVisible()) {
+      const resumedConfirmation=await finalButton.isVisible();
+      if (!resumedConfirmation) {
         const preparationStartedAt=Date.now();
         try {
           await preparePublish(state,version);
-          state.publishSettings={url:version.url,confirmedAt:Date.now()};
+          state.publishSettings={url:version.url,draftUrl:state.draftUrl,confirmedAt:Date.now()};
         } finally {
           const timing=version.timing ??= {};
           (timing.publishPreparation ??= []).push(stageTiming(preparationStartedAt));
           await save(state);
         }
+        if (await tab.url()!==state.draftUrl) throw Error('发布前已离开原草稿');
         await publishApp().click(timeout);
         await finalButton.waitFor({state:'visible',...timeout});
       }
-      if (state.publishSettings?.url!==version.url) throw Error('发布确认弹窗缺少本轮发布设置凭证');
+      if (state.publishSettings?.url!==version.url || state.publishSettings.draftUrl!==state.draftUrl) throw Error('发布确认弹窗缺少本轮发布设置凭证');
+      const previews=await visible(finalPanel.locator('video')).evaluateAll(readVideos,true);
+      if ((resumedConfirmation && !previews.length) ||
+          previews.some(v=>!sameCoverResource(v.url,version.url))) {
+        throw Error('确认窗无法核对本轮视频，请关闭确认窗后重新核验发布设置');
+      }
+      if (await tab.url()!==state.draftUrl) throw Error('发布前已离开原草稿');
       state.stage='发布已尝试';
       state.publish={url:version.url,checklist,attemptedAt:Date.now()};
       await save(state);
+      if (await tab.url()!==state.draftUrl) throw Error('最终确认前已离开原草稿');
       await finalButton.click(timeout);
       return verifyPublished(state,save,timeoutMs);
     });
@@ -713,6 +760,6 @@ export async function startA1NodeFlow({
     });
   }
 
-  return {tab,draftUrl:initial.draftUrl,submit,verifyGeneration,prepareReview,recordReview,setVideoReferencePlan,publish,verifyDetail,beginPublishedRevision,
+  return {tab,draftUrl:initial.draftUrl,submit,verifyGeneration,retryGeneration,prepareReview,recordReview,setVideoReferencePlan,publish,verifyDetail,beginPublishedRevision,
     inspect:async()=>(await readCase()).a1NodeFlow};
 }

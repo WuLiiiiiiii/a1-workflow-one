@@ -6,4 +6,6 @@ outputs/
 .env
 .env.*
 *.flow-lock
+*.node-lock
+*.node-tmp
 *.flow-tmp

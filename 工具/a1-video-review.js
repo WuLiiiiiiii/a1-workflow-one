@@ -84,6 +84,19 @@ export async function prepareVideoComparison({task,version,resultFile,outputDir}
   return comparison;
 }
 
+// 与表单入口沿用相同的编码尾部容差。画幅按目标比例检查，允许少量像素取整。
+export function videoIssues(task,asset) {
+  const {width,height,durationSeconds:actual}=asset ?? {};
+  const [w,h]=task.size.split(':').map(Number);
+  const target=task.durationSeconds;
+  const issues=[];
+  if (![width,height,w,h].every(n=>Number.isFinite(n) && n>0) || Math.abs(width/height-w/h)>=0.02)
+    issues.push('成片画幅不符，目标 '+task.size+'，实测 '+width+'×'+height);
+  if (!Number.isFinite(actual) || actual<target-0.5 || actual>target+(target===6 ? 0.75 : 0.5))
+    issues.push('成片时长不符，目标 '+target+' 秒，实测 '+actual+' 秒');
+  return issues;
+}
+
 export function validateVideoReview(plan, review, task, resultUrl) {
   validateVideoReferencePlan(plan, task);
   if (!review || !text(review.referenceEvidence) || !text(review.resultEvidence)) {
@@ -110,6 +123,10 @@ export function validateVideoReview(plan, review, task, resultUrl) {
           (!Number.isFinite(actual.observedStart) || !Number.isFinite(actual.observedEnd) ||
             actual.observedStart<0 || actual.observedEnd<=actual.observedStart)) {
         throw Error(`视频质检 ${group}.${expected.id} 需记录实际连续看片的起止时间`);
+      }
+      if (expected.continuous && actual.status==='pass' &&
+          (actual.observedStart>expected.start || actual.observedEnd<expected.end)) {
+        issues.push(group+'.'+expected.id+' 连续看片未覆盖 '+expected.start+'–'+expected.end+' 秒');
       }
       if (['fail','pending'].includes(actual.status) || (expected.critical && actual.status !== 'pass')) {
         issues.push(`${group}.${expected.id}: ${actual.evidence}`);

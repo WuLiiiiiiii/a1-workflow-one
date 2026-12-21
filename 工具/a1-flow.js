@@ -1,11 +1,11 @@
-import {access, appendFile, open, readFile, rename, unlink, writeFile} from 'node:fs/promises';
+import {access, appendFile, readFile, rename, writeFile} from 'node:fs/promises';
 import {dirname, isAbsolute} from 'node:path';
 import {act, readControl, waitForState, sameCoverResource, createExecutionTrace} from './a1-ui.js';
 import {createA1Macros} from './a1-macros.js';
 import {a1InputRolePattern, createA1Inputs} from './a1-inputs.js';
-import {reconcileA1Record, writeA1State} from './a1-state.js';
+import {reconcileA1Record, writeA1State, withCaseLock} from './a1-state.js';
 import {createA1RunRecords} from './a1-run-records.js';
-import {normalizeA1Audience, normalizeA1Topic} from './a1-intake.js';
+import {assertChosen, normalizeA1Audience, normalizeA1Topic} from './a1-intake.js';
 import {validateVideoReferencePlan, validateVideoReview, readPublishValues} from './a1-video-review.js';
 import {validateA1PromptSize} from './a1-prompt.js';
 
@@ -17,7 +17,6 @@ const draftPattern = /^https:\/\/a1\.art\/zh\/build\/[a-z0-9]+\/?$/i;
 const detailPattern = /^https:\/\/a1\.art\/zh\/([a-z0-9]{5,8})\/?$/;
 const videoQuality = 'HD';
 const resultCheckMs = 15000;
-const maxVideoReworks = 3;
 const videoResource = /^https:\/\/a1cdn\.a1\.art\/assets\/images\//;
 const detailCrop = /^https:\/\/a1cdn\.a1\.art\/assets\/crop\//;
 const resourceDirectory = url => new URL('.',url).href;
@@ -55,6 +54,8 @@ async function validatedTask(task, intake) {
   if (typeof audience!=='string' || !publishAudiences.has(audience)) {
     throw Error(`受众标签须使用页面支持的选项：${[...publishAudiences].join('、')}`);
   }
+  if (intake?.issues?.length) throw Error('承接行待核对：'+intake.issues.join('，'));
+  if (intake?.country && task.region?.[1]!==intake.country) throw Error('发布地区与承接国家不符');
   if (intake?.reference && task.reference !== intake.reference) throw Error('参考素材与当前构图的案例来源不符');
   const topic=normalizeA1Topic(task.topic);
   if (!topic) throw Error('缺少核心选题名称');
@@ -129,7 +130,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     await append({event:'flow_stage',stage,draftUrl:state.draftUrl ?? null});
     await runRecords.checkpoint(state.stage);
   };
-  const lockPath=casePath+'.flow-lock';
+  const withLock=fn=>withCaseLock(casePath,fn);
   const readCase=async()=>JSON.parse(await readFile(casePath,'utf8'));
   const saveDiagnostic=async failure=>{
     // 诊断不代表流程推进，不能让同一案例的只读/未授权检查使原句柄过期。
@@ -139,32 +140,12 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     await writeFile(temporary,JSON.stringify({...latest,a1Flow:{...latest.a1Flow,lastFailure:failure}},null,2)+'\n');
     await rename(temporary,casePath);
   };
-  const withLock=async fn=>{
-    let lock;
-    try {
-      lock=await open(lockPath,'wx');
-      await lock.writeFile(`${process.pid}\n`);
-    } catch (error) {
-      if (error.code!=='EEXIST') throw error;
-      let stalePid;
-      try { stalePid=(await readFile(lockPath,'utf8')).trim(); } catch {}
-      if (!/^\d+$/.test(stalePid)) throw error;
-      try { process.kill(Number(stalePid),0); } catch (probe) {
-        if (probe.code!=='ESRCH') throw error;
-        await unlink(lockPath);
-        lock=await open(lockPath,'wx');
-        await lock.writeFile(`${process.pid}\n`);
-      }
-      if (!lock) throw error;
-    }
-    try {return await fn();}
-    finally {await lock.close();await unlink(lockPath);}
-  };
   await withLock(async()=>{
     record=await readCase();
     await runRecords.run('bindDraft',record.a1Flow?.stage,bindDraft);
   });
   async function bindDraft() {
+    if (record.a1NodeFlow) throw Error('该案例已由节点流程绑定');
     if (resume) {
       const reconciled=reconcileA1Record(record);
       const changed=JSON.stringify(reconciled)!==JSON.stringify(record);
@@ -285,12 +266,12 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   const makeMacro=()=>createA1Macros({tab:traced,expectedGeneration:{...expected,inputs:Object.fromEntries(expected.inputs.map(({name,file})=>[name,file]))},
     ...(state.stage==='生成已尝试' && {generationAttempt:{
       url:draftUrl,before:state.generationBefore ?? [],
-      firstClickAt:state.lastGenerationSubmittedAt ?? (state.generationNotInvoked ? state.generationIntentAt : undefined),
+      firstClickAt:state.lastGenerationSubmittedAt ?? state.generationIntentAt,
       accepted:Boolean(state.generationAcceptedAt),retried:Boolean(state.generationRetryAttemptedAt),
       notInvoked:state.generationNotInvoked===true,
       uploadUrls:Object.fromEntries(Object.entries(state.uploads ?? {}).filter(([,upload])=>upload.url).map(([name,upload])=>[name,upload.url])),
     }}),ui:{
-    trace:append,readGeneration,result:preview,thumbnail,upload,generate:generateButton,refine:()=>role('button',/^精绘/),
+    draftUrl,trace:append,readGeneration,result:preview,thumbnail,upload,generate:generateButton,refine:()=>role('button',/^精绘/),
     buttonSnapshot:async()=>({generate:await data(generateButton())}),
     ...(video && {readGenerationAssets,resultTimeoutMs:240000}),
     readGenerationSubmission:async()=>{
@@ -319,6 +300,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   }});
   let macro=makeMacro();
   const submitGeneration = async submitOnly => {
+    if (await draft.url()!==draftUrl) throw Error('提交前已离开原草稿');
     const result = await macro.generateAndVerify({submitOnly});
     return submitOnly ? result : verifyGenerated(result);
   };
@@ -327,6 +309,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     if (await draft.url()!==draftUrl) throw Error('请回到本次草稿');
   };
   async function nativeClick(locator) {
+    if (await draft.url()!==draftUrl) throw Error('点击前已离开本次草稿');
     if (!clickAt) return click(()=>locator);
     let point;
     try {
@@ -340,6 +323,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       error.actionNotInvoked=true;
       throw error;
     }
+    if (await draft.url()!==draftUrl) throw Error('点击前已离开本次草稿');
     await clickAt(draft,...point);
   }
   let busy=false;
@@ -613,10 +597,8 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       throw Error('请提供本次成品地址和明确的质检结论');
     }
     if (!passed && (typeof reason!=='string' || !reason.trim())) throw Error('请记录具体的质检偏差');
-    if (!passed && ['成片待目检','首图待目检'].includes(stage) && !prompt && !(video && (selectBest || (state.rework ?? []).length>=maxVideoReworks))) throw Error('请提供修订后的完整提示词');
-    if (passed && (video || refined) && !allowFinalPublish) throw Error('本次未授权发布');
+    if (score!==undefined && (!Number.isFinite(score) || score<0 || score>100)) throw Error('整体还原度须为 0 至 100');
     if (video) {
-      if (score!==undefined && (!Number.isFinite(score) || score<0 || score>100)) throw Error('整体还原度须为 0 至 100');
       if (passed) {
         const checked=validateVideoReview(videoPlan(),checklist,
           {reference:expected.reference,durationSeconds:expected.video.durationSeconds},url);
@@ -626,6 +608,10 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       await save(stage,{videoVersions:versions.map(version=>sameCoverResource(version.url,url)
         ? {...version,review:{passed,reason:reason ?? version.review?.reason ?? null,score:score ?? version.review?.score ?? null,
           ...(checklist && {checklist}),at:Date.now()}} : version)});
+    }
+    if (!video) {
+      const entry={url,passed,score,reason,prompt:expected.prompt,at:Date.now()};
+      await save(stage,{[refined ? 'refinedReview' : 'imageReview']:entry});
     }
     await append({event:'asset_reviewed',stage,url,passed,...(reason && {reason}),...(score!==undefined && {score})});
     return {stage,passed,reason};
@@ -648,6 +634,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   }
 
   const flow={tab:draft,draftUrl,get stage(){return state.stage;},get baseImage(){return state.baseImage;},get refinedImage(){return state.refinedImage;},
+    recordReview,
     inspectInputs:async()=>inputs.read(),
     rebindInputs:sequential('rebindInputs',async()=>{
       await guard('草稿已绑定','试拍已上传');
@@ -701,6 +688,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
         await click(()=>q.locator('[class*=size_selector_item-]').filter({has:text(size),visible:true}));
       }
       if (video) await configureVideo();
+      if (await draft.url()!==draftUrl) throw Error('上传前已离开本次草稿');
       const uploaded=await macro.prepareUpload(dirname(casePath),expected.inputs);
       if (!uploaded.ok) return uploaded;
       if (state.stage!=='试拍已上传') {
@@ -711,6 +699,10 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     verifyGeneration:sequential('verifyGeneration',async({timeoutMs=resultCheckMs}={})=>{
       await guard('生成已尝试');
       return verifyGenerated(await macro.verifyGeneration({timeoutMs}));
+    }),
+    retryGeneration:sequential('retryGeneration',async options=>{
+      await guard('生成已尝试');
+      return verifyGenerated(await macro.retryGeneration(options));
     }),
     regenerate:sequential('regenerate',async(promptText,reason,{submitOnly=false}={})=>{
       await guard(video ? '成片待目检' : '首图待目检');
@@ -725,13 +717,17 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       validateA1PromptSize(revised.prompt);
       if (video) validateA1PromptSize(revised.video.prompt);
       const rework=state.rework ?? [];
-      if (rework.length>=(video ? maxVideoReworks : 2)) throw Error(video ? '已达到三次视频返工上限，请比较已保存的所有版本并选优' : '已重生两轮，请保留当前结果并说明剩余偏差');
       if (video && !state.videoVersions) {
         await save(state.stage,{videoVersions:[{...state.videoResult,url:state.baseVideo,prompt:expected.prompt,videoPrompt:expected.video.prompt}]});
       }
+      if (rework.some(r=>r.previousPrompt===revised.prompt && r.previousVideoPrompt===revised.video?.prompt))
+        throw Error('已试过相同提示词，请改变策略或选优');
+      const change={reason,at:Date.now(),
+        previousPrompt:expected.prompt,previousVideoPrompt:expected.video?.prompt,
+        previousResult:video ? state.baseVideo : state.baseImage,review:video ? undefined : state.imageReview};
       Object.assign(expected,revised);
       macro=makeMacro();
-      await save('试拍已上传',{expected,rework:[...rework,{reason,at:Date.now()}]});
+      await save('试拍已上传',{expected,rework:[...rework,change]});
       await runRecords.trace({event:'rework_requested',reason});
       await pastePrompt();
       if (video) await configureVideo();
@@ -748,6 +744,8 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       if (video) return prepareVideoPublish(reviewedImage);
       await guard('首图待目检','精绘已尝试','发布设置已核对');
       if (!reviewedImage || !sameCoverResource(reviewedImage,state.baseImage)) throw Error('请先目检本次首图');
+      await assertChosen(record,draftUrl,state.baseImage);
+      if (state.imageReview?.url===state.baseImage && !state.imageReview.passed) throw Error('当前首图未通过质检');
       if (state.stage==='首图待目检') {
         const refinementBefore=(await assets(preview())).map(asset=>asset.url).filter(Boolean);
         await save('精绘已尝试',{refinementBefore,refinementPreviewUrl:null,
@@ -784,6 +782,8 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       if (!allowFinalPublish || !reviewedAsset || !sameCoverResource(reviewedAsset,approved)) {
         throw Error(video ? '请先确认本次成片通过质检并已授权发布' : '请先目检本次精绘图并确认已授权发布');
       }
+      await assertChosen(record,draftUrl,video ? state.baseVideo : state.baseImage);
+      if (!video && state.refinedReview?.url===approved && !state.refinedReview.passed) throw Error('当前精绘图未通过质检');
       if (video) await assertVideoReviewed(approved);
       await openFinal();
       const input=panel().getByPlaceholder('滤镜标题',{exact:true});
@@ -797,6 +797,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       if (!button.visible || button.disabled || await input.evaluate(e=>e.value)!==expected.finalTitle ||
           (await description.count()>0 && (await data(description)).rawValue!=='') ||
           !matching) throw Error('最终发布预览不符');
+      await guard(video ? '视频待发布' : '精绘待目检');
       await save('发布已尝试',{finalTitle:expected.finalTitle});
       try {
         await publishStep('最终发布按钮',()=>nativeClick(finalButton));
@@ -834,13 +835,15 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       return candidates[0];
     }),
     async reviewAndAdvance(review) {
+      if (review?.passed && (video || state.stage==='精绘待目检') && !allowFinalPublish) throw Error('本次未授权发布');
       const {stage}=await recordReview(review);
       const {url,passed,prompt,reason,selectBest}=review;
       if (!passed) {
         if (!['成片待目检','首图待目检'].includes(stage)) throw Error(`质检未通过，保留原草稿：${reason}`);
-        if (video && (selectBest || (state.rework ?? []).length>=maxVideoReworks)) {
+        if (video && selectBest) {
           return {selectionRequired:true,versions:flow.videoVersions};
         }
+        if (!prompt) return {reworkRequired:true,reason};
         return flow.regenerate(prompt,reason,{submitOnly:true});
       }
       if (stage==='精绘待目检') return flow.publish(url);

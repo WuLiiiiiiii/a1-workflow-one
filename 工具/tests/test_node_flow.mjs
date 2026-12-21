@@ -324,12 +324,19 @@ try {
   showNewVideo=false;
   await recoveredInputs.submit({prompt:revision,reason:'复用已就绪的双人试拍图'});
   assert.deepEqual(uploadActions,[]);
-  assert.deepEqual(actions,['/^立即尝试/','/^立即尝试/']);
-  assert.ok((await recoveredInputs.inspect()).pendingGeneration.retryAttemptedAt);
+  assert.deepEqual(actions,['/^立即尝试/']);
+  assert.equal((await recoveredInputs.inspect()).pendingGeneration.retryAttemptedAt,undefined);
   assert.equal(inputGraphReads,1);
   assert.equal(slotChecks,0);
   assert.deepEqual((await recoveredInputs.inspect()).uploads,reusedUploads);
 
+  await assert.rejects(recoveredInputs.retryGeneration(),/未入队/);
+  const waiting=await recoveredInputs.inspect();
+  waiting.pendingGeneration.attemptedAt-=10000;
+  await save(waiting);
+  await recoveredInputs.retryGeneration({evidence:'原草稿历史显示提交被拒绝'});
+  assert.equal(generateClicks,2);
+  await assert.rejects(recoveredInputs.retryGeneration({evidence:'再次尝试'}),/限补点/);
   const reviewPath=join(folder,'另一个案例.json');
   const reviewVideoFile=join(folder,'试拍.mp4');
   await writeFile(reviewVideoFile,'video fixture');
@@ -426,13 +433,15 @@ try {
   assert.equal(latest.durationSeconds,6.581);
   assert.equal(latest.width,480);
 
-  const first={...version,url:oldVideo,prompt:'第一版词'};
+  const first={...version,durationSeconds:10,url:oldVideo,prompt:'第一版词'};
   const trialVersions=[first,{...version,prompt:'后续试拍词'}];
   const chooseFirst={draftUrl,stage:'待视频目检',task:trialTask,versions:trialVersions,publishSettings:{url:newVideo}};
   const approvedReview={...structuredClone(checklist),resultUrl:first.url,tailEvidence:'实际尾帧里仍看得到骑手。'};
   Object.assign(approvedReview.beats[0],{status:'pass',evidence:'第4秒骑手在牛背上转向'});
   let publishClicks=0;
+  let modalVideos=[first];
   const confirmationPanel={...locator,
+    locator:selector=>{assert.equal(selector,'video');return {...locator,evaluateAll:async()=>modalVideos};},
     getByPlaceholder:()=>{assert.fail('最终确认窗无需读取标题');},
     getByRole:(role,{name})=>{
       assert.equal(role,'button');
@@ -461,6 +470,22 @@ try {
   await assert.rejects(publisher.publish({url:first.url,checklist:approvedReview}),/缺少本轮发布设置凭证/);
   assert.equal(publishClicks,0);
   await save({...chooseFirst,publishSettings:{url:first.url}});
+  url='https://a1.art/zh/build-flow/wrong';
+  await assert.rejects(publisher.publish({url:first.url,checklist:approvedReview}),/草稿/);
+  assert.equal(publishClicks,0);
+  url=draftUrl;
+  for (const bad of [{durationSeconds:6.583},{width:1088,height:608}]) {
+    await save({...chooseFirst,versions:[{...first,...bad}],publishSettings:{url:first.url}});
+    await assert.rejects(publisher.publish({url:first.url,checklist:approvedReview}),/时长|画幅/);
+    assert.equal(publishClicks,0);
+  }
+  await save({...chooseFirst,publishSettings:{url:first.url,draftUrl}});
+  for (const preview of [[],[version]]) {
+    modalVideos=preview;
+    await assert.rejects(publisher.publish({url:first.url,checklist:approvedReview}),/确认窗/);
+    assert.equal(publishClicks,0);
+  }
+  modalVideos=[first];
   const chosen=await publisher.publish({url:first.url,checklist:approvedReview,timeoutMs:0});
   assert.equal(publishClicks,1);
   assert.equal(chosen.url,first.url);
@@ -516,6 +541,7 @@ try {
           ? control({click:async()=>{regionOpen=true;}}) : scopedField(regionValue);
         if (selector.includes('select-YLa2')) return scopedField('L1 严格安全');
         if (selector==='.viewContainer-TIk6') return control({
+          locator:()=>control({evaluateAll:async()=>[]}),
           getByPlaceholder:()=>{assert.fail('最终确认窗无需读取标题');},
           getByRole:(role,{name})=>{
             assert.equal(role,'button');
@@ -609,7 +635,7 @@ try {
       ...(alreadyAssociated ? [] : [matches ? '关联' : '新建']),'发布应用','发布']);
     assert.equal(associated,alreadyAssociated || !!matches);
     assert.ok(topicFields.every(value=>values.has(value)));
-    assert.equal(fieldReads,1+Number(!alreadyAssociated));
+    assert.equal(fieldReads,2+Number(!alreadyAssociated));
     assert.deepEqual(confirmedFields,[
       ...(missingRating ? ['L1 严格安全'] : []),...(selectRegion ? [regionValue] : []),
       ...(!alreadyAssociated && !matches ? topicFields : []),

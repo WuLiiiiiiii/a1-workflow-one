@@ -62,7 +62,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
     waitForState(state,{timeoutMs,trace,snapshot,probe:()=>probeAssets(state,readAssets,before,submission)});
   const generationAssets = ui.readGenerationAssets ?? (()=>images(ui.result(0)));
   const generationResult = signal => ({状态:'已生成，待视觉质检',成品URL:signal.assets.map(x=>x.url)});
-  const waitGeneration = (submission,timeoutMs=ui.resultTimeoutMs ?? 120000) => step('等待A1生成结果',async()=>{
+  const waitGeneration = (submission,timeoutMs=ui.resultTimeoutMs ?? 120000,retryEvidence) => step('等待A1生成结果',async()=>{
     const deadline=Date.now()+timeoutMs;
     let signal=await waitForState('generation',{timeoutMs,trace,snapshot,probe:async()=>{
       const result=await probeAssets('generation',generationAssets,submission.before,submission);
@@ -73,10 +73,11 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
         await markAccepted(submission);
         return result;
       }
+      if (!retryEvidence) return result;
       const button=need('generate');
-      if (Date.now()<(submission.firstClickAt ?? Infinity)+5000) return result;
+      if (!submission.notInvoked && Date.now()<(submission.firstClickAt ?? Infinity)+5000) return result;
       return await button.count()===1 && await button.isVisible() && await enabled(button)
-        ? {ok:true,retry:evidence?.evidence || '5 秒内没有出现生成结果或处理中状态'} : result;
+        ? {ok:true,retry:retryEvidence} : result;
     }});
     if (signal.retry) {
       if (await tab.url()!==submission.url) throw Error('请回到原草稿核验本次生成');
@@ -85,9 +86,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
       // 补点前再次确认；按钮可用、等待超时都不证明未提交。
       const evidence=submission.notInvoked ? null : await ui.readGenerationSubmission?.();
       if (!latest.ok && !submission.accepted && evidence?.status==='accepted') await markAccepted(submission);
-      const retryConfirmed=submission.notInvoked || evidence?.status==='not_submitted' ||
-        (Date.now()>=(submission.firstClickAt ?? Infinity)+5000 && evidence?.status!=='accepted');
-      if (!latest.ok && !submission.accepted && retryConfirmed) {
+      if (!latest.ok && !submission.accepted && retryEvidence) {
         submission.retried=true;
         submission.notInvoked=false;
         await ui.recordGenerationRetryIntent?.(Date.now());
@@ -244,11 +243,11 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
     async generateAndVerify({submitOnly=false}={}) {
       return run('generateAndVerify',async()=>{
         if(generation || checkingGeneration) throw Error('已有生成尝试，请用 verifyGeneration 在原草稿核验');
-        if(!uploadsVerified) throw Error('upload_signal_unbound: 尚无本次上传核验成功记录');
+        if (!uploadsVerified) throw Error('upload_signal_unbound: 尚无本次上传核验成功记录');
         checkingGeneration=true;
         try {
           const url=await tab.url();
-          if (!url) throw Error('未确认当前草稿地址');
+          if (!url || (ui.draftUrl && ui.draftUrl!==url)) throw Error('未确认当前草稿地址');
           const before=(await generationAssets()).map(x=>x.url).filter(Boolean);
           await preflightGeneration();
           await ui.recordGenerationIntent?.({before});
@@ -276,6 +275,18 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
           if(await tab.url()!==submitted.url)throw Error('请回到原草稿核验本次生成');
           return await waitGeneration(submitted,timeoutMs);
         } finally { checkingGeneration=false; }
+      });
+    },
+    async retryGeneration({evidence,timeoutMs}={}) {
+      return run('retryGeneration',async()=>{
+        const submitted=generation;
+        if (!submitted || checkingGeneration || submitted.accepted || submitted.retried) throw Error('当前轮次不可补点');
+        const proof=submitted.notInvoked ? '点击未调用' : typeof evidence==='string' && evidence.trim();
+        if (!proof) throw Error('请提供原草稿未入队的证据');
+        if (await tab.url()!==submitted.url) throw Error('请回到原草稿核验本次生成');
+        checkingGeneration=true;
+        try { return await waitGeneration(submitted,timeoutMs,proof); }
+        finally { checkingGeneration=false; }
       });
     },
     async submitRefinement() {

@@ -3,5 +3,5 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "scripts": { "test": "for test in 工具/tests/test_*.mjs; do node \"$test\" || exit 1; done && python3 工具/tests/test_stats.py" }
+  "scripts": { "test": "node 工具/tests/run.mjs" }
 }
