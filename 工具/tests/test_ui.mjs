@@ -69,7 +69,7 @@ try{
   resultSrc='https://a1cdn.a1.art/static/image/Invalid-image.10b9049f.png';
  })};
  const signals=[];
- const selection={title:'English Title',prompt:'本次完整提示词',size:'9:16',model:'GPT image 2'};
+ const selection={title:'English Title',prompt:'本次完整提示词',size:'9:16'};
  const observed={...selection,size:'3:4',slots:['baby']};
  const pipeline=createA1Macros({tab:{url:async()=>'https://a1.art/editor',getAXState:async()=>'',playwright:{waitForEvent:async()=>({setFiles:async()=>{src='https://a1cdn.a1.art/upload.png';}})}},
  expectedGeneration:{...selection,inputs:{baby:uploadDir+'/input.png'}},
@@ -80,7 +80,6 @@ try{
  assert.match((await pipeline.generateAndVerify()).异常,/生图页比例未确认: 3:4/);
  assert.equal(generateClicks,0);
  observed.size=selection.size;
- observed.model='Universal Style 4.0';
  const failedGeneration=await pipeline.generateAndVerify();
  assert.equal(failedGeneration.code,'generation_failed');
  assert.equal(generateClicks,1);
@@ -123,10 +122,11 @@ try{
  assert.equal((await queued.macro.verifyGeneration()).ok,true);
 
  const unknown=await recoveryScenario(oldResult,'detached');
- assert.equal((await unknown.macro.generateAndVerify()).生成核验.提交状态,'未知');
- assert.match((await unknown.macro.verifyGeneration()).生成核验.后续操作,/状态未知.*补点依据/);
+ const unknownFirst=await unknown.macro.generateAndVerify();
+ assert.equal(unknownFirst.生成核验.提交状态,'已派发，结果未知');
+ assert.match(unknownFirst.生成核验.后续操作,/继续在原草稿核验结果，不要再次提交/);
  unknown.state.evidence={status:'not_submitted'};
- assert.equal((await unknown.macro.verifyGeneration()).生成核验.提交状态,'未知');
+ assert.equal((await unknown.macro.verifyGeneration()).生成核验.提交状态,'已派发，结果未知');
  assert.equal(unknown.state.clicks,1);
  unknown.state.evidence={status:'not_submitted',evidence:'本次请求明确被拒绝，未入队'};
  unknown.state.url=draft+'-other';
@@ -137,6 +137,9 @@ try{
  const earlyClock=realNow();
  try {
   Date.now=()=>earlyClock+10000;
+  const checkOnly=await unknown.macro.verifyGeneration({allowRetry:false});
+  assert.equal(checkOnly.code,'generation_timeout');
+  assert.equal(unknown.state.clicks,1,'超时后只查回执时不能补点');
   assert.equal((await unknown.macro.verifyGeneration()).ok,true);
  } finally {
   Date.now=realNow;
@@ -145,6 +148,25 @@ try{
  assert.equal(unknown.state.clicks,2);
  assert.equal(unknown.state.events.filter(e=>e.event==='generation_retry_same_draft').length,1);
  assert(unknown.state.events.some(e=>e.event==='step_end'&&e.name==='等待A1生成结果'&&typeof e.duration_ms==='number'));
+
+ const failedRetry=await recoveryScenario(oldResult,undefined,{
+  recordGenerationRetryIntent:async()=>{failedRetry.state.buttonCount=2;},
+ });
+ try {
+  const started=realNow();
+  Date.now=()=>started;
+  assert.equal((await failedRetry.macro.generateAndVerify({submitOnly:true})).ok,true);
+  Date.now=()=>started+5000;
+  const result=await failedRetry.macro.verifyGeneration();
+  assert.equal(result.code,'locator_ambiguous');
+  assert.equal(result.actionNotInvoked,undefined);
+  assert.equal(result.生成核验.提交状态,'已派发，结果未知');
+  assert.match(result.生成核验.后续操作,/继续在原草稿核验结果，不要再次提交/);
+  assert.equal(failedRetry.state.clicks,1);
+ } finally {Date.now=realNow;}
+ failedRetry.state.result=newResult;
+ assert.equal((await failedRetry.macro.verifyGeneration()).ok,true);
+ assert.equal(failedRetry.state.clicks,1);
 
  const silent=await recoveryScenario(oldResult,undefined,{resultTimeoutMs:6000});
  assert.equal((await silent.macro.generateAndVerify({submitOnly:true})).ok,true);

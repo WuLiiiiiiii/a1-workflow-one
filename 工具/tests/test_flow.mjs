@@ -175,7 +175,7 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
       }})}});
       if(selector.includes('gifImage'))return loc(()=>img(state.cover || state.base,!!state.cover));
       if(selector.includes('image_container'))return loc(()=>img(state.cover,true));
-      if(selector.includes('size_selector_item'))return loc(()=>[{}],{click:()=>{if(!wrongSize)state.ratio='9:16 (768x1376)';}});
+      if(selector.includes('size_selector_item'))return {getByText:()=>loc(()=>[{}],{click:()=>{state.uploadCountAtRatio=state.uploadCount;if(!wrongSize)state.ratio='9:16 (768x1376)';}})};
       if(selector.includes('viewContainer'))return {
         getByPlaceholder:text=>text==='滤镜标题'?loc(()=>state.finalOpen?[{value:state.finalTitle}]:[],{
           fill:value=>{state.finalTitle=value;}}):loc(()=>state.post?[{value:''}]:[]),
@@ -298,16 +298,16 @@ try {
   await assert.rejects(()=>flow.preparePublish(refined),/目检/);
   assert.equal(good.state.refineClicks,0);
   await assert.rejects(()=>flow.reviewAndAdvance({url:refined,passed:true}),/质检结论/);
-  const enhanced=await flow.reviewAndAdvance({url:first.url,passed:true});
+  assert.equal(good.state.uploadCountAtRatio,1);
+  assert.deepEqual(await flow.reviewAndAdvance({url:first.url,passed:true}),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal(good.state.topicClicks,1);
   assert.equal(good.state.regionLabelClicks,1);
   assert.equal(good.state.settingsClicks,1);
   assert.equal(good.state.refineClicks,1);
-  assert.deepEqual(await flow.reviewAndAdvance({url:enhanced.url,passed:true}),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal((await saved(good.casePath)).shortCode,'abc12');
   assert.equal((await saved(good.casePath)).a1Flow.detailImage,original);
   assert.match(await readFile(join(good.casePath+'.执行记录','state.md'),'utf8'),/详情核验 \| 已结束/);
-  await assert.rejects(()=>flow.publish(enhanced.url),/当前阶段/);
+  await assert.rejects(()=>flow.publish(refined),/当前阶段/);
   assert.equal(good.state.publishClicks,1);
 
   const badRatio=await scenario('bad-ratio',{wrongSize:true});
@@ -324,12 +324,17 @@ try {
   assert.match((await nativeRatioFlow.generate()).异常,/比例未确认/);
   assert.equal(nativeRatio.state.generateClicks,0);
 
+  const draftOnlyImageRun=await scenario('draft-no-publish');
+  const draftOnlyImage=await (await draftOnlyImageRun.start()).generate();
+  const draftOnlyImageFlow=await draftOnlyImageRun.resume(false);
+  assert.equal((await draftOnlyImageFlow.preparePublish(draftOnlyImage.url)).url,refined);
+  assert.equal(draftOnlyImageRun.state.publishClicks,0);
+  await assert.rejects(()=>draftOnlyImageFlow.publish(refined),/未授权/);
   const badCover=await scenario('bad-cover',{wrongCover:true});
   const wrongCoverFlow=await badCover.start();
   const wrongCoverFirst=await wrongCoverFlow.generate();
-  await wrongCoverFlow.preparePublish(wrongCoverFirst.url);
-  await assert.rejects(()=>wrongCoverFlow.publish(refined),/最终发布预览不符/);
-  assert.equal(badCover.state.publishClicks,0);
+  assert.equal((await wrongCoverFlow.preparePublish(wrongCoverFirst.url)).shortCode,'abc12');
+  assert.equal(badCover.state.publishClicks,1);
 
   const files=await Promise.all(['woman','man','baby','group'].map(async name=>{
     const file=join(root,name+'.jpg');
@@ -385,8 +390,7 @@ try {
   assert.equal(lost.state.uploadCount,2);
   assert.equal((await saved(lost.casePath)).a1Flow.draftToFirstGenerateMs,undefined);
   assert.equal((await saved(lost.casePath)).a1Flow.lastGenerationSubmittedAt,null);
-  const recoveredCover=await restored.preparePublish(restored.baseImage);
-  assert.deepEqual(await restored.publish(recoveredCover.url),{detailUrl:page.detail,shortCode:'abc12'});
+  assert.deepEqual(await restored.preparePublish(restored.baseImage),{detailUrl:page.detail,shortCode:'abc12'});
   await assert.rejects(()=>flowWithLostReply.verifyGeneration(),/已有新进度/);
   const afterPublish=await lost.resume();
   assert.equal((await afterPublish.verifyDetail()).shortCode,'abc12');
@@ -404,20 +408,21 @@ try {
   const pendingRefine=await scenario('reopen-after-refine-timeout',{deferRefinement:true});
   const pendingFlow=await pendingRefine.start();
   const pendingImage=await pendingFlow.generate();
-  assert.deepEqual(await pendingFlow.preparePublish(pendingImage.url,{submitOnly:true}),{ok:true,stage:'精绘已尝试'});
+  assert.deepEqual(await pendingFlow.preparePublish(pendingImage.url,{submitOnly:true}),{ok:true,stage:'发布设置已核对'});
   await assert.rejects(()=>pendingFlow.verifyRefinement({timeoutMs:0}),/refine_timeout/);
   const pendingState=(await saved(pendingRefine.casePath)).a1Flow;
-  assert.equal(pendingState.stage,'精绘已尝试');
+  assert.equal(pendingState.stage,'发布设置已核对');
   assert.equal(pendingState.refinementPreviewUrl,null);
   assert.ok(Number.isFinite(pendingState.refinementSubmittedAt));
-  assert.equal(pendingRefine.state.settingsClicks,0);
+  assert.equal(pendingRefine.state.settingsClicks,1);
+  assert.equal(pendingRefine.state.publishClicks,0);
   assert.match(await readFile(join(pendingRefine.casePath+'.执行记录','state.md'),'utf8'),/对照质检与修订 \| 进行中/);
   const retryRead=await pendingRefine.resume();
   pendingRefine.state.cover=refined.replace('/run/','/another-run/');
   await assert.rejects(()=>retryRead.verifyRefinement({timeoutMs:0}),/refine_timeout/);
   pendingRefine.state.cover=refined;
   assert.equal((await retryRead.verifyRefinement({timeoutMs:0})).url,refined);
-  assert.equal((await retryRead.preparePublish(pendingImage.url)).url,refined);
+  assert.equal((await retryRead.preparePublish(pendingImage.url)).shortCode,'abc12');
   assert.equal(pendingRefine.state.refineClicks,1);
 
   const lostRefine=await scenario('lost-refine-reply',{loseRefinementReply:true});
@@ -426,7 +431,7 @@ try {
   await assert.rejects(()=>lostRefineFlow.preparePublish(lostRefineImage.url),e=>e.code==='refine_submission_unknown');
   const restoredRefine=await lostRefine.resume();
   assert.equal((await restoredRefine.verifyRefinement({timeoutMs:0})).url,refined);
-  assert.equal((await restoredRefine.preparePublish(lostRefineImage.url)).url,refined);
+  assert.equal((await restoredRefine.preparePublish(lostRefineImage.url)).shortCode,'abc12');
   assert.equal(lostRefine.state.refineClicks,1);
 
   const skippedRefine=await scenario('refine-button-missing',{hideRefinement:true});
@@ -436,26 +441,24 @@ try {
   assert.equal(skippedRefine.state.refineClicks,0);
   assert.equal(retryRefine.stage,'首图待目检');
   skippedRefine.state.hideRefinement=false;
-  assert.equal((await retryRefine.preparePublish(skippedRefineImage.url)).url,refined);
+  assert.equal((await retryRefine.preparePublish(skippedRefineImage.url)).shortCode,'abc12');
   assert.equal(skippedRefine.state.refineClicks,1);
 
   const stoppedAfterRefine=await scenario('reopen-after-refine',{blockSettings:true});
   const stoppedFlow=await stoppedAfterRefine.start();
   const stoppedImage=await stoppedFlow.generate();
   await assert.rejects(()=>stoppedFlow.preparePublish(stoppedImage.url),/publish_timeout/);
-  assert.equal((await saved(stoppedAfterRefine.casePath)).a1Flow.refinementPreviewUrl,refined);
+  assert.equal((await saved(stoppedAfterRefine.casePath)).a1Flow.refinementPreviewUrl,null);
   stoppedAfterRefine.state.blockSettings=false;
   const resumedRefine=await stoppedAfterRefine.resume();
-  assert.equal((await resumedRefine.preparePublish(stoppedImage.url)).url,refined);
-  assert.deepEqual(await resumedRefine.publish(refined),{detailUrl:page.detail,shortCode:'abc12'});
+  assert.deepEqual(await resumedRefine.preparePublish(stoppedImage.url),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal(stoppedAfterRefine.state.generateClicks,1);
   assert.equal(stoppedAfterRefine.state.refineClicks,1);
 
   const lostPublish=await scenario('lost-publish-reply',{losePublishReply:true});
   const lostPublishFlow=await lostPublish.start();
   const lostPublishImage=await lostPublishFlow.generate();
-  await lostPublishFlow.preparePublish(lostPublishImage.url);
-  await assert.rejects(()=>lostPublishFlow.publish(refined),/模拟发布已受理但连接丢失/);
+  await assert.rejects(()=>lostPublishFlow.preparePublish(lostPublishImage.url),/模拟发布已受理但连接丢失/);
   const publication=(await saved(lostPublish.casePath)).a1Flow;
   assert.equal(publication.stage,'发布已尝试');
   assert.equal(publication.detailUrl,undefined);
@@ -546,16 +549,15 @@ try {
   const batchFlow=await startA1Flow({browser:batchSite.browser,home:batchSite.home,casePath:batch.next.casePath,
     task:{...task,inputs:files.slice(0,2),reference:batch.next.reference},allowFinalPublish:true});
   const batchFirst=await batchFlow.generate();
-  const batchCover=await batchFlow.preparePublish(batchFirst.url);
+  const {detailReview}=await batchFlow.preparePublish(batchFirst.url);
   assert.equal(batchSite.state.prompt,task.prompt);
-  const {detailReview}=await batchFlow.publish(batchCover.url);
   assert.equal(detailReview.detailTitle,'测试滤镜');
   assert.match(await readFile(join(batchItemDir,'state.md'),'utf8'),/详情核验 \| 进行中/);
   assert.deepEqual(detailReview.cropImages,[cropped]);
   assert.equal((await readA1Batch(join(root,'batch'))).next.index,1);
   const cropFlow=await startA1Flow({tab:batchSite.tab,casePath:batch.next.casePath,resume:true,allowFinalPublish:true});
   await assert.rejects(()=>cropFlow.confirmDetailCover({...detailReview,detailImage:original}),/重新目检/);
-  await assert.rejects(()=>cropFlow.publish(batchCover.url),/发布已尝试/);
+  await assert.rejects(()=>cropFlow.publish(refined),/发布已尝试/);
   assert.deepEqual(await cropFlow.confirmDetailCover({...detailReview,detailImage:cropped}),{detailUrl:page.detail,shortCode:'abc12'});
   assert.deepEqual(await cropFlow.verifyDetail(),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal(batchSite.state.publishClicks,1);
@@ -569,8 +571,7 @@ try {
   const baked=await scenario('baked-detail-cover',{detailCrop:bakedCover});
   const bakedFlow=await baked.start();
   const bakedFirst=await bakedFlow.generate();
-  const bakedRefined=await bakedFlow.preparePublish(bakedFirst.url);
-  const bakedReview=(await bakedFlow.publish(bakedRefined.url)).detailReview;
+  const bakedReview=(await bakedFlow.preparePublish(bakedFirst.url)).detailReview;
   assert.deepEqual(bakedReview.cropImages,[bakedCover]);
   assert.equal((await saved(baked.casePath)).a1Flow.stage,'发布已尝试');
   await assert.rejects(()=>bakedFlow.confirmDetailCover({...bakedReview,detailImage:original}),/重新目检/);
@@ -706,12 +707,14 @@ try {
   assert.equal(revisionState.publishedRevisions[0].snapshot.detailVideo,revisedClip);
   assert.equal(revisionState.rework,undefined);
   await assert.rejects(()=>restoredVideo.beginPublishedRevision({reason:'不得重复开启同一修订'}),/当前阶段/);
-  assert.equal((await restoredVideo.generate({submitOnly:true})).ok,true);
+  const resumedRevision=await videoRun.resume();
+  assert.equal(resumedRevision.stage,'草稿已绑定');
+  assert.equal((await resumedRevision.generate({submitOnly:true})).ok,true);
   const updatedClip=clip.replace('video','updated');
   videoRun.state.videoUrl=updatedClip;
-  assert.equal((await restoredVideo.verifyGeneration({timeoutMs:0})).url,updatedClip);
-  await assert.rejects(()=>restoredVideo.preparePublish(updatedClip),/视频质检/);
-  assert.deepEqual(await restoredVideo.reviewAndAdvance({url:updatedClip,passed:true,checklist:{...checklist,resultUrl:updatedClip}}),{detailUrl:page.detail,shortCode:'abc12'});
+  assert.equal((await resumedRevision.verifyGeneration({timeoutMs:0})).url,updatedClip);
+  await assert.rejects(()=>resumedRevision.preparePublish(updatedClip),/视频质检/);
+  assert.deepEqual(await resumedRevision.reviewAndAdvance({url:updatedClip,passed:true,checklist:{...checklist,resultUrl:updatedClip}}),{detailUrl:page.detail,shortCode:'abc12'});
   const updatedState=(await saved(videoRun.casePath)).a1Flow;
   assert.equal(updatedState.detailVideo,updatedClip);
   assert.equal(updatedState.publishedRevisions[0].snapshot.detailVideo,revisedClip);
@@ -719,7 +722,7 @@ try {
   const existingTopicFlow=await existingTopicRun.start();
   const existingTopicImage=await existingTopicFlow.generate();
   await existingTopicFlow.preparePublish(existingTopicImage.url);
-  assert.equal(existingTopicRun.state.settingsReads,2);
+  assert.equal(existingTopicRun.state.settingsReads,1);
   assert.equal(existingTopicRun.state.topicClicks,0);
   assert.equal(existingTopicRun.state.regionLabelClicks,0);
   const mismatchedTopicRun=await scenario('existing-topic-mismatched-audience',{selectedTopic:true});
@@ -742,7 +745,7 @@ try {
   assert.equal(blockedRegion.state.publishClicks,0);
   blockedRegion.state.blockRegion=false;
   const recoveredRegionCover=await blockedRegionFlow.preparePublish(blockedRegionImage.url);
-  assert.equal(recoveredRegionCover.url,refined);
+  assert.equal(recoveredRegionCover.shortCode,'abc12');
   assert.equal(blockedRegion.state.settingsClicks,1);
   assert.equal(blockedRegion.state.refineClicks,1);
   assert.equal(blockedRegion.state.regionLabelClicks,1);
@@ -759,7 +762,7 @@ try {
       assert.equal(mock.state.publishClicks,0);
       assert.equal(mock.state.refineClicks,1);
     } else {
-      assert.equal((await flow.preparePublish(image.url)).url,refined);
+      assert.equal((await flow.preparePublish(image.url)).shortCode,'abc12');
       assert.equal(mock.state.settings.includes('棚拍'),name==='supported');
     }
   }

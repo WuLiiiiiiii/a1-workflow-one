@@ -16,7 +16,7 @@ try {
   const version={url:newVideo,width:608,height:1088,durationSeconds:6.583};
   let url=draftUrl;
   let candidates=[version];
-  let detailTitle='2027 Handshake';
+  let detailTitle='握手效果';
   const locator={
     filter(){return this;},
     evaluateAll:async(read,...args)=>read(candidates.map(candidate=>({
@@ -390,6 +390,10 @@ try {
   candidates=[{...version,url:oldVideo}];
   await assert.rejects(recovered.verifyDetail({timeoutMs:0}),/detail_timeout/);
   candidates=[version];
+  assert.notEqual(detailTitle,pending.task.title);
+  url='https://a1.art/zh/other';
+  await assert.rejects(recovered.verifyDetail({timeoutMs:0}),/detail_timeout/);
+  url=detailUrl;
   const verified=await recovered.verifyDetail({timeoutMs:0});
   assert.equal(verified.shortCode,'6sl36');
   assert.equal(verified.detailUrl,detailUrl);
