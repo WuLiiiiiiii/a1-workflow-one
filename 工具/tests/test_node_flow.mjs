@@ -19,6 +19,7 @@ try {
   let detailTitle='握手效果';
   const locator={
     filter(){return this;},
+    count:async()=>0,
     evaluateAll:async(read,...args)=>read(candidates.map(candidate=>({
       src:candidate.url,currentSrc:candidate.url,readyState:candidate.durationSeconds ? 2 : 0,
       videoWidth:candidate.width,videoHeight:candidate.height,duration:candidate.durationSeconds,
@@ -55,8 +56,11 @@ try {
     'overall_soundscape:','人群的欢呼声。','',
     'non_diegetic_music:','N/A',
   ].join('\n');
+  await assert.rejects(startA1NodeFlow({casePath:current.casePath,tab,getNativeTab:async()=>{},
+    fields:{title:'驾驭小白牛',prompt:fullPrompt,referencePlan,files:{man:model}}}),/英文滤镜标题/);
+  assert.equal((await readA1Batch(caseDir)).next.stage,'待制作');
   const fromIntake=await startA1NodeFlow({casePath:current.casePath,tab,getNativeTab:async()=>{},
-    fields:{title:'White Bull Rodeo',prompt:fullPrompt,referencePlan,files:{man:model},topicMode:'new'}});
+    fields:{title:'  White Bull Rodeo  ',prompt:fullPrompt,referencePlan,files:{man:model},topicMode:'new'}});
   assert.deepEqual((await fromIntake.inspect()).task,{
     title:'White Bull Rodeo',region:['拉美','巴西'],theme:'短剧剧情',topicMode:'new',audience:'单人男性',
     topic:'驾驭小白牛',reference,prompt:fullPrompt,referencePlan,durationSeconds:10,size:'9:16',
@@ -324,11 +328,25 @@ try {
   showNewVideo=false;
   await recoveredInputs.submit({prompt:revision,reason:'复用已就绪的双人试拍图'});
   assert.deepEqual(uploadActions,[]);
-  assert.deepEqual(actions,['/^立即尝试/','/^立即尝试/']);
-  assert.ok((await recoveredInputs.inspect()).pendingGeneration.retryAttemptedAt);
+  assert.deepEqual(actions,['/^立即尝试/']);
+  assert.equal((await recoveredInputs.inspect()).pendingGeneration.retryAttemptedAt,undefined);
   assert.equal(inputGraphReads,1);
   assert.equal(slotChecks,0);
   assert.deepEqual((await recoveredInputs.inspect()).uploads,reusedUploads);
+  await assert.rejects(recoveredInputs.retryGeneration({evidence:'按钮亮着，没看到动画'}),/明确页面证据/);
+  assert.equal(generateClicks,1);
+  const pendingState=await recoveredInputs.inspect();
+  pendingState.pendingGeneration.attemptedAt=Date.now()-5000;
+  await save(pendingState);
+  const evidence='模拟：自动保存未完成，本次生成未提交';
+  animationVisible=true;
+  await assert.rejects(recoveredInputs.retryGeneration({evidence}),/已有生成信号/);
+  assert.equal(generateClicks,1);
+  animationVisible=false;
+  assert.equal((await recoveredInputs.retryGeneration({evidence})).retried,true);
+  assert.equal(generateClicks,2);
+  await assert.rejects(recoveredInputs.retryGeneration({evidence}),/已补点/);
+  assert.equal(generateClicks,2);
 
   const reviewPath=join(folder,'另一个案例.json');
   const reviewVideoFile=join(folder,'试拍.mp4');
@@ -465,7 +483,8 @@ try {
   await assert.rejects(publisher.publish({url:first.url,checklist:approvedReview}),/缺少本轮发布设置凭证/);
   assert.equal(publishClicks,0);
   await save({...chooseFirst,publishSettings:{url:first.url}});
-  const chosen=await publisher.publish({url:first.url,checklist:approvedReview,timeoutMs:0});
+  await publisher.recordReview({url:first.url,checklist:approvedReview});
+  const chosen=await publisher.publish({url:first.url,timeoutMs:0});
   assert.equal(publishClicks,1);
   assert.equal(chosen.url,first.url);
   assert.equal(chosen.prompt,first.prompt);

@@ -40,6 +40,8 @@ assert.deepEqual(validate(continuityPlan,pendingReview),{
 });
 const continuityReview=structuredClone(review);
 Object.assign(continuityReview.beats[1],{observedStart:4.3,observedEnd:5.4});
+assert.match(validate(continuityPlan,continuityReview).issues[0],/未覆盖 4–6 秒/);
+Object.assign(continuityReview.beats[1],{observedStart:4,observedEnd:6});
 assert.equal(validate(continuityPlan,continuityReview).passed,true);
 assert.deepEqual(readPublishValues([{innerText:'重复选题\n重复选题',getAttribute:()=>null,
   querySelectorAll:()=>[{getAttribute:()=> '重复选题'}]}]),['重复选题']);
