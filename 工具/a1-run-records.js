@@ -10,7 +10,7 @@ const phases = {
   视频待发布: [4, '未开始'], 发布已尝试: [4, '进行中'], 详情已核验: [steps.length, '已结束'],
 };
 const operationSteps = {
-  bindDraft:0, rebindInputs:1, generate:1, submit:1, regenerate:3, verifyGeneration:2,
+  bindDraft:0, rebindInputs:1, generate:1, submit:1, regenerate:3, verifyGeneration:2, retryGeneration:2,
   setVideoReferencePlan:3, prepareReview:3, recordReview:3, preparePublish:3, verifyRefinement:3, selectVideoVersion:3,
   publish:4, verifyDetail:5, confirmDetailCover:5, beginPublishedRevision:3,
 };

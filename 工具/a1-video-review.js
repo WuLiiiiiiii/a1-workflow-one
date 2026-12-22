@@ -111,6 +111,10 @@ export function validateVideoReview(plan, review, task, resultUrl) {
             actual.observedStart<0 || actual.observedEnd<=actual.observedStart)) {
         throw Error(`视频质检 ${group}.${expected.id} 需记录实际连续看片的起止时间`);
       }
+      if (expected.continuous && actual.status==='pass' &&
+          (actual.observedStart>expected.start || actual.observedEnd<expected.end)) {
+        issues.push(`${group}.${expected.id}: 连续看片未覆盖 ${expected.start}–${expected.end} 秒`);
+      }
       if (['fail','pending'].includes(actual.status) || (expected.critical && actual.status !== 'pass')) {
         issues.push(`${group}.${expected.id}: ${actual.evidence}`);
       }
