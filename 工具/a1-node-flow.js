@@ -6,7 +6,7 @@ import {prepareVideoComparison, validateVideoReferencePlan, validateVideoReview,
 import {createA1RunRecords, recordsDirectory} from './a1-run-records.js';
 import {validateA1VideoPrompt} from './a1-prompt.js';
 
-const draftRoute = /^https:\/\/a1\.art\/zh\/build-flow\/[a-z0-9]+\/?$/;
+const draftRoute = /^https:\/\/a1\.art\/zh\/build-flow\/([a-z0-9]+)\/?$/;
 const detailRoute = /^https:\/\/a1\.art\/zh\/([a-z0-9]{5,8})\/?$/;
 const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const visible = locator => locator.filter({visible:true});

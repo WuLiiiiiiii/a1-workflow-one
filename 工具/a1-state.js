@@ -5,6 +5,10 @@ import {dirname,join} from 'node:path';
 export function reconcileA1Record(record) {
   const flow=record.a1Flow;
   if (!flow) return record;
+  // 旧版修订只有历史快照，顶层可能仍保留上次发布的回执。
+  const previousPublication=flow.publishedRevisions?.at(-1)?.snapshot?.publishedVerifiedAt;
+  if (flow.publishedRevisionActive===true ||
+      (Number.isFinite(previousPublication) && record.publishedVerifiedAt===previousPublication)) return record;
   const code=record.detailUrl?.match(/^https:\/\/a1\.art\/zh\/([a-z0-9]{5,8})\/?$/)?.[1];
   const hasPublishedEvidence=code && code===record.shortCode && Number.isFinite(record.publishedVerifiedAt);
   if (!hasPublishedEvidence) return record;
@@ -33,6 +37,9 @@ export async function writeA1State(casePath,state) {
   const latest=JSON.parse(await readFile(casePath,'utf8'));
   const record={...latest,a1Flow:state,receivedAt:state.receivedAt ?? latest.receivedAt,
     executionTrace:latest.executionTrace ?? join(dirname(casePath),'执行跟踪.jsonl')};
+  if (state.publishedRevisionActive===true) {
+    for (const key of ['detailUrl','shortCode','publishedVerifiedAt','baseImage','refinedImage','detailImage','detailVerification','detailResourceVerified','status','publishedVideo']) delete record[key];
+  }
   if (state.expected) {
     record.finalPrompt=state.expected.prompt;
     record.region=state.expected.region;

@@ -52,13 +52,17 @@ async function validatedTask(task, intake) {
   const audience=normalizeA1Audience(task?.audience);
   const required = ['title', 'finalTitle', 'prompt', 'topic', 'reference'];
   if (required.some(key => typeof task?.[key] !== 'string' || !task[key].trim())) throw Error('选题、参考素材、模特或生成参数缺失');
+  // 图片建稿前已定好标题和每个槽位的模特文件；发布时直接使用这份配置。
+  const title=task.video ? task.title : task.title.trim();
+  const finalTitle=task.video ? task.finalTitle : task.finalTitle.trim();
+  if (!task.video && /[\r\n\t]/.test(finalTitle)) throw Error('建稿前请提供一行精简的发布标题');
   if (typeof audience!=='string' || !publishAudiences.has(audience)) {
     throw Error(`受众标签须使用页面支持的选项：${[...publishAudiences].join('、')}`);
   }
   if (intake?.reference && task.reference !== intake.reference) throw Error('参考素材与当前构图的案例来源不符');
   const topic=normalizeA1Topic(task.topic);
   if (!topic) throw Error('缺少核心选题名称');
-  if (!/^[\x20-\x7e]+$/.test(task.title) || !/[A-Za-z]/.test(task.title)) throw Error('生图标题须使用英文');
+  if (!/^[\x20-\x7e]+$/.test(title) || !/[A-Za-z]/.test(title)) throw Error('生图标题须使用英文');
   let video;
   if (task.video!==undefined) {
     const {prompt,durationSeconds}=task.video ?? {};
@@ -83,13 +87,12 @@ async function validatedTask(task, intake) {
   }
   if (!Array.isArray(task.region) || task.region.length !== 2 || task.region.some(value => typeof value !== 'string' || !value.trim())) throw Error('请提供地区的两级页面标签');
   if (!['existing','new','auto'].includes(task.topicMode)) throw Error('选题关联方式须为 existing、new 或 auto');
-  if (task.topicId!=null && (typeof task.topicId!=='string' || !task.topicId.trim())) throw Error('选题 ID 必须是非空字符串');
   if (!isAbsolute(task.reference)) throw Error('请绑定本次参考素材绝对路径');
   await Promise.all([access(task.reference), ...inputs.map(input=>access(input.file))]);
   const prompt=(video ? normalizeVideoPrompt : normalizeImagePrompt)(task.prompt);
   if (!prompt) throw Error('缺少完整首帧或图片提示词');
   if (task.theme!=null && typeof task.theme!=='string') throw Error('主题标签须为页面显示的文字');
-  return {...task, topic, topicId:task.topicId?.trim() || undefined, audience, prompt, theme:task.theme?.trim() || undefined,
+  return {...task, title, finalTitle, topic, audience, prompt, theme:task.theme?.trim() || undefined,
     inputs:inputs.map(({name,file})=>({name,file})), region:[...task.region], size,
     ...(video && {video})};
 }
@@ -140,23 +143,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     await rename(temporary,casePath);
   };
   const withLock=async fn=>{
-    let lock;
-    try {
-      lock=await open(lockPath,'wx');
-      await lock.writeFile(`${process.pid}\n`);
-    } catch (error) {
-      if (error.code!=='EEXIST') throw error;
-      let stalePid;
-      try { stalePid=(await readFile(lockPath,'utf8')).trim(); } catch {}
-      if (!/^\d+$/.test(stalePid)) throw error;
-      try { process.kill(Number(stalePid),0); } catch (probe) {
-        if (probe.code!=='ESRCH') throw error;
-        await unlink(lockPath);
-        lock=await open(lockPath,'wx');
-        await lock.writeFile(`${process.pid}\n`);
-      }
-      if (!lock) throw error;
-    }
+    const lock=await open(lockPath,'wx');
     try {return await fn();}
     finally {await lock.close();await unlink(lockPath);}
   };
@@ -254,9 +241,16 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     durationSeconds<=expected.video.durationSeconds+(expected.video.durationSeconds===6 ? 0.75 : 0.5);
   const readGenerationAssets = async () => (await videoPreview().evaluateAll(readVideos))
     .map(asset=>({...asset,ready:videoMatchesTask(asset)}));
-  const covers = () => q.locator('.image_container-aDEu img').filter({visible:true});
   const panel = () => q.locator('.viewContainer-TIk6');
   const ratio = async () => (await q.domSnapshot()).match(/^\s*- generic: (\d+:\d+ \(\d+x\d+\))$/m)?.[1];
+  async function setRatio() {
+    const current=await ratio();
+    if (!current) throw Error('未读到页面画幅');
+    if (current===size) return;
+    const option=()=>q.locator('[class*=size_selector_item-]').getByText(size,{exact:true}).filter({visible:true});
+    if (!await option().isVisible()) await click(()=>text(current).filter({visible:true}));
+    await click(option);
+  }
   const assets = locator => locator.evaluateAll(nodes=>nodes.map(i=>({url:i.currentSrc||i.src,ready:i.complete&&i.naturalWidth>0,width:i.naturalWidth,height:i.naturalHeight})));
   const data = locator => locator.evaluate(readControl);
   const normalizePrompt = video ? normalizeVideoPrompt : normalizeImagePrompt;
@@ -286,6 +280,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     ...(state.stage==='生成已尝试' && {generationAttempt:{
       url:draftUrl,before:state.generationBefore ?? [],
       firstClickAt:state.lastGenerationSubmittedAt ?? (state.generationNotInvoked ? state.generationIntentAt : undefined),
+      invoked:Boolean(state.lastGenerationSubmittedAt),
       accepted:Boolean(state.generationAcceptedAt),retried:Boolean(state.generationRetryAttemptedAt),
       notInvoked:state.generationNotInvoked===true,
       uploadUrls:Object.fromEntries(Object.entries(state.uploads ?? {}).filter(([,upload])=>upload.url).map(([name,upload])=>[name,upload.url])),
@@ -509,10 +504,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       await publishStep('选题搜索框',()=>act(search,{name:'选题搜索框',
         action:'fill',args:[expected.topic],waitForReady:true,retryAfterInvocation:false}));
       const escaped=expected.topic.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-      const topicMatch=expected.topicId
-        ? new RegExp(`^${escaped} ID: ${expected.topicId}(?:\\b|\\s)`)
-        : new RegExp(`^${escaped}(?: ID:|$)`);
-      const existing=role('option',topicMatch);
+      const existing=role('option',new RegExp(`^${escaped}(?: ID:|$)`));
       const noData=text('暂无数据');
       const newOption=role('button',new RegExp(`新建选题「${escaped}」`)).filter({visible:true});
       const visibleExisting=existing.filter({visible:true});
@@ -527,7 +519,10 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
         return {ok:emptySince!==null && Date.now()-emptySince>=400,matched:false,count};
       }}));
       if (matched) await clickPublish(`关联选题 · ${expected.topic}`,()=>visibleExisting);
-      else await clickPublish(`新建选题 · ${expected.topic}`,()=>newOption);
+      else {
+        if (!video && !allowFinalPublish) throw Error(`本次只留草稿，未新建选题「${expected.topic}」`);
+        await clickPublish(`新建选题 · ${expected.topic}`,()=>newOption);
+      }
       const fields=[['选择选题类型',topicType],['选择受众标签',expected.audience]];
       for (const [label,value] of fields) {
         const current=await publishValues();
@@ -678,6 +673,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       const oldRevision=state.revision ?? 0;
       state={revision:oldRevision,receivedAt:state.receivedAt,expected:revised,draftUrl,
         draftOpenedAt:Date.now(),uploads:state.uploads,
+        publishedRevisionActive:true,
         publishedRevisions:[...publishedRevisions,{reason,at:Date.now(),snapshot}]};
       expected=revised;
       await save('草稿已绑定');
@@ -694,23 +690,21 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       await title().fill(expected.title);
       await pastePrompt();
       await configureInputs();
-      const current=await ratio();
-      if (!current) throw Error('未读到页面画幅');
-      if (current!==size) {
-        await click(()=>text(current));
-        await click(()=>q.locator('[class*=size_selector_item-]').filter({has:text(size),visible:true}));
+      if (video) {
+        await setRatio();
+        await configureVideo();
       }
-      if (video) await configureVideo();
       const uploaded=await macro.prepareUpload(dirname(casePath),expected.inputs);
       if (!uploaded.ok) return uploaded;
+      if (!video) await setRatio();
       if (state.stage!=='试拍已上传') {
         await save('试拍已上传');
       }
       return submitGeneration(submitOnly);
     }),
-    verifyGeneration:sequential('verifyGeneration',async({timeoutMs=resultCheckMs}={})=>{
+    verifyGeneration:sequential('verifyGeneration',async({timeoutMs=resultCheckMs,allowRetry=true}={})=>{
       await guard('生成已尝试');
-      return verifyGenerated(await macro.verifyGeneration({timeoutMs}));
+      return verifyGenerated(await macro.verifyGeneration({timeoutMs,allowRetry}));
     }),
     regenerate:sequential('regenerate',async(promptText,reason,{submitOnly=false}={})=>{
       await guard(video ? '成片待目检' : '首图待目检');
@@ -737,6 +731,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       if (video) await configureVideo();
       const uploaded=await macro.prepareUpload(dirname(casePath),expected.inputs);
       if (!uploaded.ok) return uploaded;
+      if (!video) await setRatio();
       return submitGeneration(submitOnly);
     }),
     verifyRefinement:sequential('verifyRefinement',async({timeoutMs=resultCheckMs}={})=>{
@@ -746,11 +741,11 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     }),
     preparePublish:sequential('preparePublish',async (reviewedImage,{submitOnly=false,timeoutMs=resultCheckMs}={})=>{
       if (video) return prepareVideoPublish(reviewedImage);
-      await guard('首图待目检','精绘已尝试','发布设置已核对');
+      await guard('首图待目检','精绘已尝试','发布设置已核对','精绘待目检');
       if (!reviewedImage || !sameCoverResource(reviewedImage,state.baseImage)) throw Error('请先目检本次首图');
       if (state.stage==='首图待目检') {
         const refinementBefore=(await assets(preview())).map(asset=>asset.url).filter(Boolean);
-        await save('精绘已尝试',{refinementBefore,refinementPreviewUrl:null,
+        await save('精绘已尝试',{refinementBefore,refinementPreviewUrl:null,publishSettings:null,
           refinementIntentAt:Date.now(),refinementSubmittedAt:null});
         const draw=await macro.submitRefinement();
         if (!draw.ok) {
@@ -765,47 +760,26 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
         }
         await save('精绘已尝试',{refinementSubmittedAt:Date.now()});
       }
+      // 2026-12-22：图片精绘和设置并行。正式任务在精绘完成后直接发布，不比对封面。
+      let publishSettings=state.publishSettings;
+      if (!publishSettings || (!await settingsButton().isVisible() && !await finalTitleInput().isVisible())) {
+        try {
+          await append({event:'refinement_settings_started',duringRefinement:!state.refinementPreviewUrl});
+          publishSettings=await ensureSettings();
+          await save(state.stage==='精绘待目检' ? state.stage : '发布设置已核对',{publishSettings});
+        } catch (error) {
+          if (!submitOnly) throw error;
+          await append({event:'refinement_settings_deferred',reason:error.message,code:error.code});
+          return {ok:true,stage:state.stage,settingsIssue:error.message};
+        }
+      }
       if (submitOnly) return {ok:true,stage:state.stage};
-      await readRefinement(timeoutMs);
-      const publishSettings=await ensureSettings();
-      if (state.stage==='精绘已尝试') await save('发布设置已核对',{publishSettings});
-      const {refined}=await waitForState('refine',{timeoutMs,trace:append,probe:async()=>{
-        const refined=(await assets(covers())).find(a=>a.ready && sameCoverResource(a.url,state.refinementPreviewUrl));
-        return {ok:!!refined,refined};
-      }});
-      const checkedSettings=await publishStep('精绘后的发布设置读回',checkSettings);
-      await save('精绘待目检',{refinedImage:refined.url,publishSettings:checkedSettings});
-      await openFinal(checkedSettings);
-      return refined;
+      const refined=await readRefinement(timeoutMs);
+      // 保留旧阶段名以便旧案例继续；此阶段已不要求再次目检。
+      await save('精绘待目检',{refinedImage:refined.url,publishSettings});
+      return allowFinalPublish ? publishAsset(refined.url,publishSettings) : refined;
     }),
-    publish:sequential('publish',async reviewedAsset=>{
-      await guard(video ? '视频待发布' : '精绘待目检');
-      const approved=video ? state.baseVideo : state.refinedImage;
-      if (!allowFinalPublish || !reviewedAsset || !sameCoverResource(reviewedAsset,approved)) {
-        throw Error(video ? '请先确认本次成片通过质检并已授权发布' : '请先目检本次精绘图并确认已授权发布');
-      }
-      if (video) await assertVideoReviewed(approved);
-      await openFinal();
-      const input=panel().getByPlaceholder('滤镜标题',{exact:true});
-      await input.fill(expected.finalTitle);
-      const finalButton=role('button','发布',panel());
-      const description=panel().getByPlaceholder(/分享一下你对这个(?:图片|视频)的感受吧/);
-      const button=await data(finalButton);
-      const matching=video
-        ? await verifyFinalVideo(approved)
-        : (await assets(panel().locator('img'))).some(asset=>asset.ready && sameCoverResource(asset.url,approved));
-      if (!button.visible || button.disabled || await input.evaluate(e=>e.value)!==expected.finalTitle ||
-          (await description.count()>0 && (await data(description)).rawValue!=='') ||
-          !matching) throw Error('最终发布预览不符');
-      await save('发布已尝试',{finalTitle:expected.finalTitle});
-      try {
-        await publishStep('最终发布按钮',()=>nativeClick(finalButton));
-      } catch (error) {
-        if (error.actionNotInvoked===true) await save(video ? '视频待发布' : '精绘待目检');
-        throw error;
-      }
-      return verifyDetail({reopen:false});
-    }),
+    publish:sequential('publish',publishAsset),
     verifyDetail:sequential('verifyDetail',verifyDetail),
     confirmDetailCover:sequential('confirmDetailCover',async({detailUrl,detailTitle,detailImage}={})=>{
       if (video || !['发布已尝试','详情已核验'].includes(state.stage)) throw Error('仅已提交发布的图片支持裁剪封面核验');
@@ -850,6 +824,32 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     },
   };
   return flow;
+  async function publishAsset(asset,checkedSettings) {
+    const readyStage=video ? '视频待发布' : '精绘待目检';
+    await guard(readyStage);
+    const approved=video ? state.baseVideo : state.refinedImage;
+    if (!allowFinalPublish) throw Error('本次未授权发布');
+    if (!asset || !sameCoverResource(asset,approved)) throw Error('请使用本草稿当前的成品');
+    if (video) await assertVideoReviewed(approved);
+    await openFinal(checkedSettings);
+    const input=panel().getByPlaceholder('滤镜标题',{exact:true});
+    await input.fill(expected.finalTitle);
+    const finalButton=role('button','发布',panel());
+    const description=panel().getByPlaceholder(/分享一下你对这个(?:图片|视频)的感受吧/);
+    const button=await data(finalButton);
+    if (!button.visible || button.disabled || await input.evaluate(e=>e.value)!==expected.finalTitle ||
+        (await description.count()>0 && (await data(description)).rawValue!=='') ||
+        (video && !await verifyFinalVideo(approved))) throw Error('最终发布预览不符');
+    await guard(readyStage);
+    await save('发布已尝试',{finalTitle:expected.finalTitle});
+    try {
+      await publishStep('最终发布按钮',()=>nativeClick(finalButton));
+    } catch (error) {
+      if (error.actionNotInvoked===true) await save(readyStage);
+      throw error;
+    }
+    return verifyDetail({reopen:false});
+  }
   async function pastePrompt(locator=prompt,value=expected.prompt) {
     const target=normalizePrompt(value);
     const native=await getNativeTab?.(draft);
@@ -906,8 +906,6 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
         return {ok:!!cover,cover};
       }});
       if (state.stage==='成片待目检') await save('视频待发布',{publishSettings,videoCoverUrl:cover.url});
-    } else if (!(await assets(covers())).some(a=>a.ready && sameCoverResource(a.url,state.refinedImage))) {
-      throw Error('当前自动封面与原精绘图不对应');
     }
     await clickPublish('发布应用按钮',settingsButton);
     await waitPublish('最终发布面板',async()=>({ok:await visibleMatch(finalTitleInput())}));
@@ -984,7 +982,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
 
   async function saveVerifiedDetail(result,detailVerification) {
     const {detailUrl,shortCode,detailTitle,detailImage,detailVideo}=result;
-    await save('详情已核验',{detailUrl,shortCode,detailTitle,...(video ? {detailVideo} : {detailImage}),
+    await save('详情已核验',{publishedRevisionActive:false,detailUrl,shortCode,detailTitle,...(video ? {detailVideo} : {detailImage}),
       detailVerification,detailReview:null,publishedVerifiedAt:state.publishedVerifiedAt ?? Date.now(),detailCheckedAt:Date.now()});
     return {detailUrl,shortCode};
   }

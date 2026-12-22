@@ -62,7 +62,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
     waitForState(state,{timeoutMs,trace,snapshot,probe:()=>probeAssets(state,readAssets,before,submission)});
   const generationAssets = ui.readGenerationAssets ?? (()=>images(ui.result(0)));
   const generationResult = signal => ({状态:'已生成，待视觉质检',成品URL:signal.assets.map(x=>x.url)});
-  const waitGeneration = (submission,timeoutMs=ui.resultTimeoutMs ?? 120000) => step('等待A1生成结果',async()=>{
+  const waitGeneration = (submission,timeoutMs=ui.resultTimeoutMs ?? 120000,allowRetry=true) => step('等待A1生成结果',async()=>{
     const deadline=Date.now()+timeoutMs;
     let signal=await waitForState('generation',{timeoutMs,trace,snapshot,probe:async()=>{
       const result=await probeAssets('generation',generationAssets,submission.before,submission);
@@ -73,6 +73,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
         await markAccepted(submission);
         return result;
       }
+      if (!allowRetry) return result;
       const button=need('generate');
       if (Date.now()<(submission.firstClickAt ?? Infinity)+5000) return result;
       return await button.count()===1 && await button.isVisible() && await enabled(button)
@@ -89,11 +90,9 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
         (Date.now()>=(submission.firstClickAt ?? Infinity)+5000 && evidence?.status!=='accepted');
       if (!latest.ok && !submission.accepted && retryConfirmed) {
         submission.retried=true;
-        submission.notInvoked=false;
         await ui.recordGenerationRetryIntent?.(Date.now());
         await trace({event:'generation_retry_same_draft',url:submission.url,evidence:signal.retry});
-        try { await step('原草稿重新提交生成',()=>clickGenerate(submission)); }
-        catch(error) { submission.notInvoked=error.actionNotInvoked===true; throw error; }
+        await step('原草稿重新提交生成',()=>clickGenerate(submission));
         const at=Date.now();
         await ui.recordGenerationRetry?.(at);
         await trace({event:'generation_retry_submitted',at});
@@ -135,11 +134,23 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
     });
   }
   async function clickGenerate(submission) {
-    await act(async()=>{
-      if (await tab.url()!==submission.url) throw Error('生成操作已离开原草稿');
-      submission.firstClickAt ??= Date.now();
-      return need('generate');
-    },{retryAfterInvocation:false});
+    try {
+      await act(async()=>{
+        if (await tab.url()!==submission.url) throw Error('生成操作已离开原草稿');
+        submission.firstClickAt ??= Date.now();
+        return need('generate');
+      },{retryAfterInvocation:false});
+    } catch (error) {
+      if (error.actionNotInvoked===true) {
+        if (!submission.retried) submission.notInvoked=true;
+      } else {
+        submission.invoked=true;
+        submission.notInvoked=false;
+      }
+      throw error;
+    }
+    submission.invoked=true;
+    submission.notInvoked=false;
   }
   const need = key => {
     if (!ui[key]) throw new Error(`缺少当前页面绑定: ${key}`);
@@ -170,15 +181,15 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
       await trace({event:'macro_error',macro:name,code:e.code||null,error:String(e),snapshot:currentSnapshot});
       const recovery=['generateAndVerify','verifyGeneration'].includes(name) && generation ? {
         原草稿URL:generation.url,
-        提交状态:generation.accepted ? '已提交' : generation.notInvoked ? '未提交' : '未知',
+        提交状态:generation.accepted ? '已提交' : generation.invoked ? '已派发，结果未知' : generation.notInvoked ? '未提交' : '未知',
         已原页重试:generation.retried,
-        后续操作:generation.accepted ? '继续在原草稿核验结果，不要再次提交' :
-          generation.notInvoked ? '确认点击未调用，可在原草稿补点一次' :
+        后续操作:generation.accepted || generation.invoked ? '继续在原草稿核验结果，不要再次提交' :
+          generation.notInvoked && !generation.retried ? '确认点击未调用，可在原草稿补点一次' :
           '状态未知，继续在原草稿核验；按钮恢复可用或等待变久都不能作为补点依据',
       } : undefined;
       return {ok:false, 成功标志:false, 停在哪:at, 最后状态:currentSnapshot, 状态说明:'故障时实时快照，unknown表示当前信号不可读',
         ...(recovery ? {生成核验:recovery} : {}),
-        ...(e.actionNotInvoked===true && {actionNotInvoked:true}),
+        ...(e.actionNotInvoked===true && !recovery?.已原页重试 && {actionNotInvoked:true}),
         code:e.code||null,candidates:e.candidates||null,
         异常:String(e.message || e), 时间戳:{开始:start, 结束:Date.now()}, 宏:name};
     }
@@ -252,11 +263,10 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
           const before=(await generationAssets()).map(x=>x.url).filter(Boolean);
           await preflightGeneration();
           await ui.recordGenerationIntent?.({before});
-          const submission={before,url,accepted:false,notInvoked:false,retried:false};
+          const submission={before,url,accepted:false,notInvoked:false,invoked:false,retried:false};
           generation=submission;
           try { await step('提交生成',()=>clickGenerate(submission)); }
           catch(error) {
-            submission.notInvoked=error.actionNotInvoked===true;
             if (submission.notInvoked) await ui.recordGenerationNotInvoked?.();
             throw error;
           }
@@ -266,7 +276,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
         } finally { checkingGeneration=false; }
       });
     },
-    async verifyGeneration({timeoutMs}={}) {
+    async verifyGeneration({timeoutMs,allowRetry=true}={}) {
       return run('verifyGeneration',async()=>{
         const submitted=generation;
         if(!submitted)throw Error('无本次生成提交记录');
@@ -274,7 +284,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
         checkingGeneration=true;
         try {
           if(await tab.url()!==submitted.url)throw Error('请回到原草稿核验本次生成');
-          return await waitGeneration(submitted,timeoutMs);
+          return await waitGeneration(submitted,timeoutMs,allowRetry);
         } finally { checkingGeneration=false; }
       });
     },

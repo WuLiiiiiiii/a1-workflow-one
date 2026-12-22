@@ -188,14 +188,14 @@ export async function prepareA1Batch({caseDir,source,attachments,receivedAt=Date
 
 // 反推词与模特挑选仍由本次任务提供，业务字段直接沿用对应飞书行。
 export function taskFromA1Intake(row,{title,finalTitle=title,prompt,videoPrompt,referencePlan,files,region=row.region,
-  theme=row.theme,topicId,topicMode='auto'}={}) {
+  theme=row.theme,topicMode='auto'}={}) {
   if (row.issues.length) throw Error(`第 ${row.index} 行：${row.issues.join('，')}`);
   const inputs=row.inputs.map(({name})=>({name,file:files?.[name]}));
   if (inputs.some(({file})=>typeof file!=='string' || !isAbsolute(file))) throw Error('请按本行槽位名称绑定已核对的试拍图');
   if (!region) throw Error(`请在 A1 中核对「${row.country}」的地区路径`);
   const video=row.video && {prompt:videoPrompt,durationSeconds:row.video.durationSeconds,
     ...(referencePlan && {referencePlan})};
-  return {title,finalTitle,prompt,inputs,region,theme,topicId,topicMode,...(video && {video}),
+  return {title,finalTitle,prompt,inputs,region,theme,topicMode,...(video && {video}),
     audience:row.audience,topic:row.topic,reference:row.reference};
 }
 
@@ -214,7 +214,7 @@ export async function readA1Batch(caseDir) {
     if (!flow) await initializeA1RunRecords(item.casePath).catch(error=>{
       console.warn(`A1 执行记录初始化失败（${item.casePath}）：${error.message}`);
     });
-    const done=flow?.stage==='详情已核验' && !!state.shortCode;
+    const done=flow?.stage==='详情已核验' && !!state.shortCode && flow.publishedRevisionActive!==true;
     items.push({...item,stage:flow?.stage ?? '待制作',draftUrl:flow?.draftUrl ?? null,
       detailUrl:state.detailUrl ?? null,shortCode:done ? state.shortCode : null,done,
       draftToFirstGenerateMs:flow?.draftToFirstGenerateMs ?? null});
