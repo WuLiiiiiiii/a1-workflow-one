@@ -490,13 +490,13 @@ try {
   assert.equal(chosen.prompt,first.prompt);
 
   async function publishWithTopic({name,mode,matches,empty,failed,canCreate=true,selectRegion=false,
-    alreadyAssociated=false,missingRating=false,wrongCover=false,expectedError}) {
+    alreadyAssociated=false,missingRating=false,wrongCover=false,expectedError,region=trialTask.region,savedRegion=region}) {
     const path=join(folder,name+'.json');
     await writeFile(path,JSON.stringify({a1NodeFlow:{
-      draftUrl,stage:'待视频目检',task:{...trialTask,topicMode:mode},versions:trialVersions,
+      draftUrl,stage:'待视频目检',task:{...trialTask,topicMode:mode,region:savedRegion},versions:trialVersions,
     }}));
     const clicked=[];
-    const regionValue=trialTask.region.join(' / ');
+    const regionValue=region.join(' / ');
     const values=new Set([...(missingRating ? [] : ['L1 严格安全']),...(selectRegion ? [] : [regionValue])]);
     const topicFields=['广告选题',trialTask.audience,trialTask.theme];
     const fieldByLabel=new Map(['选择选题类型','选择受众标签','选择主题标签'].map((label,i)=>[label,topicFields[i]]));
@@ -563,12 +563,12 @@ try {
         });
         if (role==='radio') return control({evaluate:async()=>true});
         if (role==='heading' && label==='选题信息') throw Error('发布设置无需再次打开选题信息');
-        if (role==='menuitem' && label===trialTask.region[0]) return control({
+        if (role==='menuitem' && label===region[0]) return control({
           isVisible:async()=>regionOpen,
           getAttribute:async()=>String(regionExpanded),
           click:async()=>{regionExpanded=true;},
         });
-        if (role==='menuitem' && label===trialTask.region[1]) return control({
+        if (role==='menuitem' && label===region[1]) return control({
           locator:()=>control({
             isVisible:async()=>countryReady,
             waitFor:async()=>{assert.ok(regionExpanded);countryReady=true;},
@@ -637,7 +637,9 @@ try {
       ...(missingRating ? ['L1 严格安全'] : []),...(selectRegion ? [regionValue] : []),
       ...(!alreadyAssociated && !matches ? topicFields : []),
     ]);
-    const {timing,review}= (await flow.inspect()).versions[0];
+    const published=await flow.inspect();
+    assert.deepEqual(published.task.region,region);
+    const {timing,review}=published.versions[0];
     assert.deepEqual(review.checklist,approvedReview);
     assert.equal(timing.review.startedAt,reviewStartedAt);
     assert.equal(timing.publishPreparation.length,1);
@@ -648,7 +650,8 @@ try {
     publishWithTopic({name:'国家与选题已就绪',mode:'auto',alreadyAssociated:true}),
     publishWithTopic({name:'优先复用',mode:'new',matches:1,empty:false,failed:false}),
     publishWithTopic({name:'新建选题',mode:'new',matches:0,empty:true,failed:false}),
-    publishWithTopic({name:'默认模式补设置并新建',mode:'auto',matches:0,empty:true,failed:false,selectRegion:true,missingRating:true}),
+    publishWithTopic({name:'墨西哥旧草稿补设置并新建',mode:'auto',matches:0,empty:true,failed:false,selectRegion:true,missingRating:true,
+      region:['西语地区','墨西哥'],savedRegion:['北美/欧洲','墨西哥']}),
     publishWithTopic({name:'封面与试拍不符',mode:'auto',alreadyAssociated:true,wrongCover:true,expectedError:/封面与选中版本不一致/}),
     publishWithTopic({name:'多条同名',mode:'new',matches:2,empty:false,failed:false,expectedError:/多条同名选题/}),
     publishWithTopic({name:'空列表',mode:'existing',matches:0,empty:true,failed:false,expectedError:/暂无数据/}),

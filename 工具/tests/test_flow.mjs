@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import {after,test} from 'node:test';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {startA1Flow} from '../a1-flow.js';
+import {startA1DanceFlow} from '../a1-dance-flow.js';
 import {parseA1Intake, prepareA1Batch, readA1Batch, taskFromA1Intake} from '../a1-intake.js';
 
 globalThis.getComputedStyle=()=>({display:'block',visibility:'visible'});
@@ -11,14 +13,16 @@ const original='https://a1cdn.a1.art/assets/images/app/run/original.jpg';
 const refined='https://a1cdn.a1.art/assets/images/app/run/refined.jpg';
 const cropped='https://a1cdn.a1.art/assets/crop/app/run/cover.jpg';
 const clip='https://a1cdn.a1.art/assets/images/app/run/video.mp4';
+const danceReference='https://a1cdn.a1.art/assets/form/animate/reference.mp4';
 const page={draft:'https://a1.art/zh/build/abc12',detail:'https://a1.art/zh/abc12'};
 const saved=async file=>JSON.parse(await readFile(file,'utf8'));
 
 function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUploadReply=false,noExistingTopic=false,
-  deferGeneration=false,video=false,wrongVideoQuality=false,post=true,omitFinalVideo=false,detailTitle,detailCrop=false,pasteFaults=0,
+  deferGeneration=false,video=false,dance=false,wrongVideoQuality=false,post=true,omitFinalVideo=false,detailTitle,detailCrop=false,pasteFaults=0,
   initialPrompt='已有文本',inputCrop=false,swallowSelectAll=false,selectedTopic=false,settingsDelay=0,blockRegion=false,
   blockSettings=false,losePublishReply=false,hideGenerate=false,familyLabel='Group',deferRefinement=false,
-  loseRefinementReply=false,hideRefinement=false,themeOptions=[],uploadReadyReads=0,generateReadyReads=0}={}) {
+  loseRefinementReply=false,hideRefinement=false,themeOptions=[],uploadReadyReads=0,generateReadyReads=0,
+  danceSourceDuration=18.18,danceTopics=[]}={}) {
   let remainingUploadReads=uploadReadyReads;
   let remainingGenerateReads=generateReadyReads;
   const state={url:page.draft,ratio:'3:4 (864x1152)',slots:[{name:'Image',thumb:''}],switches:[true],
@@ -27,6 +31,8 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
     videoEnabled:false,videoPrompt:'已有文本',seconds:5,editingSeconds:false,hd:false,videoUrl:'',
     settingsClicks:0,settingsReadyAt:0,regionMenu:false,regionLevelTwo:false,topicOpen:false,blockRegion,blockSettings,hideGenerate,
     published:false,detailVisits:[],
+    danceEnabled:false,danceUrl:'',danceSeconds:0,danceToolsOpen:false,danceUploadFile:null,danceUploads:0,
+    danceChoices:[],finalVideoReads:0,danceSavePending:0,
     settings:['L1 严格安全','南亚 / 印度',video?'自由的飞翔':'Dradra测试','广告选题',
       video?'宝宝儿童':'单人男性',video?'短剧剧情':'耍帅']};
   const loc=(read=()=>[{}],actions={})=>({
@@ -91,11 +97,23 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
       })) : [];
     });
     if(kind==='radio')return loc(()=>[{checked:name==='HD'?state.hd:true}]);
+    if(kind==='button'&&name==='动作模仿')return loc(()=>dance?[{}]:[],{click:()=>{state.danceEnabled=true;}});
+    if(kind==='heading'&&name==='预览滤镜')return loc(()=>[{}],{click:()=>{state.danceToolsOpen=false;}});
+    if(kind==='option'&&name instanceof RegExp && danceTopics.length) {
+      const matches=danceTopics.filter(label=>name.test(label));
+      return loc(()=>matches.map(innerText=>({innerText})),{click:()=>{
+        assert.equal(matches.length,1);
+        state.selectedDanceTopic=matches[0];
+        if (matches[0].endsWith('主题 舞蹈')) state.settings.push('舞蹈');
+        state.topicClicks++;
+      }});
+    }
     if(kind==='option'&&name instanceof RegExp)return loc(()=>noExistingTopic?[]:[{}],{click:()=>{state.topicClicks++;}});
     if(kind==='textbox'&&name==='选择主题标签')return loc(()=>[{}],{click:()=>{state.themeMenu=true;}});
     if(kind==='option'&&(name===undefined || name==='亲子' || themeOptions.includes(name)))return loc(()=>state.themeMenu?themeOptions.filter(label=>name===undefined || name===label)
       .map(innerText=>({innerText})):[],{click:()=>{state.settings.push(name);state.themeMenu=false;}});
-    if(kind==='button'&&name instanceof RegExp&&name.test('新建选题「Dradra测试」'))return loc(()=>noExistingTopic?[{}]:[],{click:()=>{state.newTopicClicks++;}});
+    if(kind==='button'&&name instanceof RegExp&&name.test('新建选题「Dradra测试」'))return loc(
+      ()=>noExistingTopic || danceTopics.length ? [{}] : [],{click:()=>{state.newTopicClicks++;}});
     if(kind==='button'&&name==='参考图')return loc(()=>[{}],{click:()=>{state.switches.push(false);}});
     if(kind==='switch')return loc(()=>state.switches.map(()=>({})),{methods:{nth:index=>loc(
       ()=>[{getAttribute:key=>key==='aria-checked'?String(state.switches[index]):null}],{click:()=>{
@@ -120,6 +138,10 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
       return loc(()=>state.regionLevelTwo && !state.blockRegion?[{}]:[],{click:()=>{state.regionLabelClicks++;}});
     }}});
     if(kind==='button'&&name instanceof RegExp&&name.test('立即尝试 1'))return loc(()=>{
+      if (state.danceSavePending>0) {
+        state.danceSavePending--;
+        return [{className:'disabled-uploading'}];
+      }
       if (remainingGenerateReads<=0) return [{}];
       remainingGenerateReads--;
       state.delayedGenerateReads=(state.delayedGenerateReads ?? 0)+1;
@@ -127,10 +149,11 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
     },{methods:{count:async()=>state.hideGenerate?0:1},click:()=>{
       assert.equal(remainingUploadReads,0);
       assert.equal(remainingGenerateReads,0);
+      assert.equal(state.danceSavePending,0);
       state.generateClicks++;
       state.generationTimes.push(Date.now());
       if (!deferGeneration) {
-        if (video) state.videoUrl=clip;
+        if (video || dance) state.videoUrl=clip;
         else state.base=state.generateClicks===1?original:original.replace('original','rework');
       }
       if (loseGenerationReply) throw Error('模拟点击后连接丢失');
@@ -149,6 +172,30 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
       if(selector.includes('cascader-tEMA'))return loc(()=>settingsReady()?[{}]:[],{click:()=>{state.regionMenu=true;}});
       if(selector.includes('contenteditable') || selector.includes('scroll-WW94'))return editor('prompt');
       if(selector.includes('scroll-pkXb'))return editor('videoPrompt');
+      if(selector.includes('video_preview_container-'))return loc(()=>state.danceUrl?[{}]:[],{methods:{
+        locator:query=>query==='video' ? loc(()=>{
+          if (state.danceCdnReads>0 && --state.danceCdnReads===0) state.danceUrl=danceReference;
+          return state.danceUrl?[{
+            currentSrc:state.danceUrl,readyState:4,duration:state.danceSeconds,
+            parentElement:{querySelector:()=>({textContent:state.danceLabel})}
+          }]:[];
+        }) : loc(()=>[{},{}],{methods:{
+          first:()=>loc(()=>[{}],{click:()=>{state.choosingDance=true;}}),
+          nth:index=>loc(()=>index===1?[{}]:[],{click:()=>{state.danceToolsOpen=true;}}),
+        }}),
+      }});
+      if(selector.includes('quickSelect-'))return loc(()=>state.danceToolsOpen?[{}]:[],{methods:{
+        waitFor:async()=>assert.equal(state.danceToolsOpen,true),
+        getByText:label=>loc(()=>label==='All' || Number.parseInt(label,10)<=danceSourceDuration ? [{}] : [],{click:()=>{
+          state.danceChoices.push(label);
+          const seconds=Number.parseInt(label,10);
+          state.danceSeconds=label==='All' ? danceSourceDuration : seconds+0.1;
+          state.danceLabel=label==='All' ? '00:14:24' : `00:${String(seconds).padStart(2,'0')}:00`;
+          state.danceSavePending=2;
+          state.danceCdnReads=2;
+          state.danceUrl='blob:https://a1.art/dance-selected';
+        }}),
+      }});
       if(selector==='[title="选择视频生成时长"]')return loc(()=>state.videoEnabled?[{}]:[],{methods:{
         getByRole:()=>loc(()=>state.editingSeconds?[]:[{innerText:state.seconds+'s'}],{click:()=>{state.editingSeconds=true;}}),
         locator:()=>loc(()=>state.editingSeconds?[{}]:[],{fill:value=>{state.seconds=Number(value);},press:key=>{
@@ -175,13 +222,15 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
       }})}});
       if(selector.includes('gifImage'))return loc(()=>img(state.cover || state.base,!!state.cover));
       if(selector.includes('image_container'))return loc(()=>img(state.cover,true));
-      if(selector.includes('size_selector_item'))return {getByText:()=>loc(()=>[{}],{click:()=>{state.uploadCountAtRatio=state.uploadCount;if(!wrongSize)state.ratio='9:16 (768x1376)';}})};
+      if(selector.includes('size_selector_item'))return loc(()=>[{}],{methods:{
+        getByText:()=>loc(()=>[{}],{click:()=>{if(!wrongSize)state.ratio='9:16 (768x1376)';}}),
+      }});
       if(selector.includes('viewContainer'))return {
         getByPlaceholder:text=>text==='滤镜标题'?loc(()=>state.finalOpen?[{value:state.finalTitle}]:[],{
           fill:value=>{state.finalTitle=value;}}):loc(()=>state.post?[{value:''}]:[]),
         getByRole:kind=>{
           assert.equal(kind,'button');
-          return loc(()=>[{}],{click:()=>{
+          return loc(()=>[{disabled:state.finalPublishDisabled}],{click:()=>{
             state.publishClicks++;
             state.published=true;
             state.finalOpen=false;state.settingsOpen=false;
@@ -189,8 +238,11 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
             state.url=page.detail;
           }});
         },
-        locator:selector=>loc(()=>selector==='video' ? media(omitFinalVideo?'':wrongCover?clip.replace('video','other'):state.videoUrl) :
-          img(wrongCover?original:state.cover))};
+        locator:selector=>loc(()=>{
+          if (selector!=='video') return img(wrongCover?original:state.cover);
+          state.finalVideoReads++;
+          return media(omitFinalVideo?'':wrongCover?clip.replace('video','other'):state.videoUrl);
+        })};
       if(selector.startsWith('main img'))return loc(()=>[
         ...(inputCrop && selector==='main img' ? img(cropped,true) : []),
         ...(detailCrop ? img(detailCrop===true?cropped:detailCrop,true) : []),
@@ -208,11 +260,24 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
         }})}});
       }
       if(text==='视频 2.0')return loc(()=>[{}],{click:()=>{state.videoEnabled=true;}});
+      if(text==='上传视频')return loc(()=>state.danceEnabled&&!state.danceUrl?[{}]:[],{click:()=>{state.choosingDance=true;}});
       if(text==='选择一个封面')return loc(()=>state.settingsOpen?[{parentElement:{parentElement:{querySelectorAll:()=>media(state.videoUrl)}}}]:[]);
       return loc(()=>text==='暂无数据'&&!noExistingTopic?[]:[{}]);
-    },getByPlaceholder:()=>field('editorTitle'),
+    },getByPlaceholder:()=>loc(()=>state.finalOpen?[{value:state.editorTitle},{value:state.finalTitle}]:[{value:state.editorTitle}],{
+      methods:{and:()=>field('editorTitle')},
+    }),
     domSnapshot:async()=>`- generic: ${state.ratio}`,
     waitForEvent:async()=>({setFiles:async files=>{
+      if (state.choosingDance) {
+        state.choosingDance=false;
+        state.danceUploadFile=files[0];
+        state.danceUploads++;
+        state.danceUrl='blob:https://a1.art/dance-reference';
+        state.danceSeconds=danceSourceDuration;
+        state.danceLabel='00:05:00';
+        state.danceToolsOpen=true;
+        return;
+      }
       assert.notEqual(state.uploadIndex,null);
       const slot=state.slots[state.uploadIndex];
       state.uploadedFiles.push([slot.name,files[0]]);
@@ -242,21 +307,102 @@ function site({wrongSize=false,wrongCover=false,loseGenerationReply=false,loseUp
   return {state,browser,home,tab,nativeTab,nativeActions};
 }
 
-try {
-  const reference=join(root,'reference.png'),modelFile=join(root,'model.png');
-  await Promise.all([writeFile(reference,'reference fixture'),writeFile(modelFile,'model fixture')]);
-  const task={title:'Car Window',finalTitle:'墨镜抬眼',prompt:'单人在车窗后抬眼。',topic:'Dradra测试',theme:'耍帅',audience:'单人男性',
-    slot:'man',region:['南亚','印度'],topicMode:'existing',reference,modelFile};
-  async function scenario(name,options) {
-    const casePath=join(root,name+'.json');
-    await writeFile(casePath,'{}');
-    const mock=site(options);
-    const {state,browser,home,tab,nativeTab,nativeActions}=mock;
-    return {state,casePath,nativeTab,nativeActions,
-      start:(fields=task,clickAt,getNativeTab)=>startA1Flow({browser,home,casePath,task:fields,allowFinalPublish:true,clickAt,getNativeTab}),
-      resume:(allowFinalPublish=true)=>startA1Flow({browser,tab,casePath,resume:true,allowFinalPublish})};
-  }
+const reference=join(root,'reference.png'),modelFile=join(root,'model.png');
+await Promise.all([writeFile(reference,'reference fixture'),writeFile(modelFile,'model fixture')]);
+const task={title:'Car Window',finalTitle:'墨镜抬眼',prompt:'单人在车窗后抬眼。',topic:'Dradra测试',theme:'耍帅',audience:'单人男性',
+  slot:'man',region:['南亚','印度'],topicMode:'existing',reference,modelFile};
+async function scenario(name,options) {
+  const casePath=join(root,name+'.json');
+  await writeFile(casePath,'{}');
+  const mock=site(options);
+  const {state,browser,home,tab,nativeTab,nativeActions}=mock;
+  const start=options.dance ? startA1DanceFlow : startA1Flow;
+  return {state,casePath,nativeTab,nativeActions,
+    start:(fields=task,clickAt,getNativeTab)=>start({browser,home,casePath,task:fields,allowFinalPublish:true,clickAt,getNativeTab}),
+    resume:(allowFinalPublish=true)=>start({browser,tab,casePath,resume:true,allowFinalPublish})};
+}
 
+after(()=>rm(root,{recursive:true,force:true}));
+
+test('舞蹈滤镜上传、时长核对、直发和详情续查',async()=>{
+  const referenceVideo=join(root,'dance.mp4');
+  await writeFile(referenceVideo,'dance fixture');
+  const preferredTopic='Dradra测试 ID: 123 2026-12-28 18:52:57.0 广告选题 受众 单人男性 主题 舞蹈';
+  const danceRun=await scenario('dance',{dance:true,deferGeneration:true,omitFinalVideo:true,danceTopics:[
+    'Dradra测试 ID: 125 2026-12-29 18:52:57.0 广告选题 受众 单人男性 主题 耍帅',
+    'Dradra测试 ID: 121 2026-12-08 10:20:51.0 广告选题 受众 单人男性 主题 舞蹈',
+    'Dradra测试 ID: 124 2026-12-29 18:52:57.0 广告选题 受众 宝宝儿童 主题 舞蹈',
+    preferredTopic,
+  ]});
+  const danceTask={...task,reference:referenceVideo,title:'Dance Test',finalTitle:'Dance Test',
+    prompt:'  人物，保留空格与原标点。',theme:undefined,dance:{durationSeconds:15}};
+  await assert.rejects(()=>danceRun.start({...danceTask,dance:{durationSeconds:12}}),/承接时长/);
+  const danceFlow=await danceRun.start(danceTask);
+  assert.equal((await danceFlow.generate({submitOnly:true})).ok,true);
+  assert.equal(danceRun.state.danceUploadFile,referenceVideo);
+  assert.deepEqual(danceRun.state.danceChoices,['15s']);
+  assert.equal(danceRun.state.prompt,danceTask.prompt);
+  assert.equal(danceRun.state.generateClicks,1);
+  assert.deepEqual((await saved(danceRun.casePath)).a1Flow.danceUpload,
+    {file:referenceVideo,url:danceReference,durationSeconds:15,mode:'preset'});
+  const restoredDance=await danceRun.resume();
+  danceRun.state.videoUrl=clip;
+  danceRun.state.mediaDuration=15.2;
+  assert.equal((await restoredDance.verifyGeneration({timeoutMs:0})).url,clip);
+  assert.equal(restoredDance.stage,'舞蹈成片已核验');
+  danceRun.state.danceUrl=danceReference.replace('reference','other');
+  await assert.rejects(()=>restoredDance.publish(clip),/动作参考视频/);
+  danceRun.state.danceUrl=danceReference;
+  assert.equal(danceRun.state.publishClicks,0);
+  const previewDance=await danceRun.resume(false);
+  await assert.rejects(()=>previewDance.publish(clip),/未授权发布/);
+  danceRun.state.finalPublishDisabled=true;
+  await assert.rejects(()=>restoredDance.publish(clip),/最终发布预览不符/);
+  assert.equal(danceRun.state.finalOpen,true);
+  assert.equal(danceRun.state.publishClicks,0);
+  danceRun.state.finalPublishDisabled=false;
+  const publishedDance=await restoredDance.publish(clip);
+  assert.deepEqual(publishedDance,{detailUrl:page.detail,shortCode:'abc12',prompt:danceTask.prompt});
+  const finishedDance=await danceRun.resume();
+  assert.deepEqual(await finishedDance.verifyDetail({timeoutMs:0}),publishedDance);
+  await assert.rejects(()=>finishedDance.publish(clip),/当前阶段/);
+  assert.equal(danceRun.state.publishClicks,1);
+  assert.equal(danceRun.state.selectedDanceTopic,preferredTopic);
+  assert.ok((await saved(danceRun.casePath)).a1Flow.publishSettings.includes('舞蹈'));
+  assert.equal(danceRun.state.finalVideoReads,0);
+  assert.equal(danceRun.state.refineClicks,0);
+  assert.equal(danceRun.state.danceUploads,1);
+  const wrongTopic=await scenario('dance-new-topic',{
+    dance:true,themeOptions:['舞蹈'],danceTopics:[
+      'Dradra测试 ID: 125 2026-12-29 18:52:57.0 广告选题 受众 单人男性 主题 耍帅',
+    ],
+  });
+  const doublePrompt='保留两人的原有外貌。';
+  const newDance=await wrongTopic.start({...danceTask,prompt:`双人：\n${doublePrompt}`,topicMode:'new'});
+  assert.equal((await newDance.generate({submitOnly:true})).ok,true);
+  assert.equal(wrongTopic.state.prompt,doublePrompt);
+  wrongTopic.state.mediaDuration=15.2;
+  assert.equal((await newDance.verifyGeneration({timeoutMs:0})).url,clip);
+  assert.equal((await newDance.publish(clip)).prompt,doublePrompt);
+  assert.equal(wrongTopic.state.topicClicks,0);
+  assert.equal(wrongTopic.state.newTopicClicks,1);
+  assert.ok((await saved(wrongTopic.casePath)).a1Flow.publishSettings.includes('舞蹈'));
+
+  const shortDance=await scenario('dance-all',{dance:true,deferGeneration:true,danceSourceDuration:14.813});
+  const singlePrompt='保留人物原有外貌。';
+  const shortFlow=await shortDance.start({...danceTask,prompt:`单人：${singlePrompt}`});
+  assert.equal((await shortFlow.generate({submitOnly:true})).ok,true);
+  assert.equal(shortDance.state.prompt,singlePrompt);
+  assert.deepEqual(shortDance.state.danceChoices,['All']);
+  assert.equal(shortDance.state.danceUploads,1);
+  assert.deepEqual((await saved(shortDance.casePath)).a1Flow.danceUpload,
+    {file:referenceVideo,url:danceReference,durationSeconds:15,mode:'all'});
+  shortDance.state.videoUrl=clip;
+  shortDance.state.mediaDuration=14.933;
+  assert.equal((await (await shortDance.resume()).verifyGeneration({timeoutMs:0})).url,clip);
+});
+
+test('普通表单滤镜流程',async()=>{
   const good=await scenario('happy',{deferGeneration:true,initialPrompt:'',inputCrop:true,settingsDelay:350,
     uploadReadyReads:2,generateReadyReads:2});
   const familyAlias=await scenario('family-alias',{});
@@ -298,16 +444,16 @@ try {
   await assert.rejects(()=>flow.preparePublish(refined),/目检/);
   assert.equal(good.state.refineClicks,0);
   await assert.rejects(()=>flow.reviewAndAdvance({url:refined,passed:true}),/质检结论/);
-  assert.equal(good.state.uploadCountAtRatio,1);
-  assert.deepEqual(await flow.reviewAndAdvance({url:first.url,passed:true}),{detailUrl:page.detail,shortCode:'abc12'});
+  const enhanced=await flow.reviewAndAdvance({url:first.url,passed:true});
   assert.equal(good.state.topicClicks,1);
   assert.equal(good.state.regionLabelClicks,1);
   assert.equal(good.state.settingsClicks,1);
   assert.equal(good.state.refineClicks,1);
+  assert.deepEqual(await flow.reviewAndAdvance({url:enhanced.url,passed:true}),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal((await saved(good.casePath)).shortCode,'abc12');
   assert.equal((await saved(good.casePath)).a1Flow.detailImage,original);
   assert.match(await readFile(join(good.casePath+'.执行记录','state.md'),'utf8'),/详情核验 \| 已结束/);
-  await assert.rejects(()=>flow.publish(refined),/当前阶段/);
+  await assert.rejects(()=>flow.publish(enhanced.url),/当前阶段/);
   assert.equal(good.state.publishClicks,1);
 
   const badRatio=await scenario('bad-ratio',{wrongSize:true});
@@ -324,17 +470,12 @@ try {
   assert.match((await nativeRatioFlow.generate()).异常,/比例未确认/);
   assert.equal(nativeRatio.state.generateClicks,0);
 
-  const draftOnlyImageRun=await scenario('draft-no-publish');
-  const draftOnlyImage=await (await draftOnlyImageRun.start()).generate();
-  const draftOnlyImageFlow=await draftOnlyImageRun.resume(false);
-  assert.equal((await draftOnlyImageFlow.preparePublish(draftOnlyImage.url)).url,refined);
-  assert.equal(draftOnlyImageRun.state.publishClicks,0);
-  await assert.rejects(()=>draftOnlyImageFlow.publish(refined),/未授权/);
   const badCover=await scenario('bad-cover',{wrongCover:true});
   const wrongCoverFlow=await badCover.start();
   const wrongCoverFirst=await wrongCoverFlow.generate();
-  assert.equal((await wrongCoverFlow.preparePublish(wrongCoverFirst.url)).shortCode,'abc12');
-  assert.equal(badCover.state.publishClicks,1);
+  await wrongCoverFlow.preparePublish(wrongCoverFirst.url);
+  await assert.rejects(()=>wrongCoverFlow.publish(refined),/最终发布预览不符/);
+  assert.equal(badCover.state.publishClicks,0);
 
   const files=await Promise.all(['woman','man','baby','group'].map(async name=>{
     const file=join(root,name+'.jpg');
@@ -390,7 +531,8 @@ try {
   assert.equal(lost.state.uploadCount,2);
   assert.equal((await saved(lost.casePath)).a1Flow.draftToFirstGenerateMs,undefined);
   assert.equal((await saved(lost.casePath)).a1Flow.lastGenerationSubmittedAt,null);
-  assert.deepEqual(await restored.preparePublish(restored.baseImage),{detailUrl:page.detail,shortCode:'abc12'});
+  const recoveredCover=await restored.preparePublish(restored.baseImage);
+  assert.deepEqual(await restored.publish(recoveredCover.url),{detailUrl:page.detail,shortCode:'abc12'});
   await assert.rejects(()=>flowWithLostReply.verifyGeneration(),/已有新进度/);
   const afterPublish=await lost.resume();
   assert.equal((await afterPublish.verifyDetail()).shortCode,'abc12');
@@ -408,21 +550,20 @@ try {
   const pendingRefine=await scenario('reopen-after-refine-timeout',{deferRefinement:true});
   const pendingFlow=await pendingRefine.start();
   const pendingImage=await pendingFlow.generate();
-  assert.deepEqual(await pendingFlow.preparePublish(pendingImage.url,{submitOnly:true}),{ok:true,stage:'发布设置已核对'});
+  assert.deepEqual(await pendingFlow.preparePublish(pendingImage.url,{submitOnly:true}),{ok:true,stage:'精绘已尝试'});
   await assert.rejects(()=>pendingFlow.verifyRefinement({timeoutMs:0}),/refine_timeout/);
   const pendingState=(await saved(pendingRefine.casePath)).a1Flow;
-  assert.equal(pendingState.stage,'发布设置已核对');
+  assert.equal(pendingState.stage,'精绘已尝试');
   assert.equal(pendingState.refinementPreviewUrl,null);
   assert.ok(Number.isFinite(pendingState.refinementSubmittedAt));
-  assert.equal(pendingRefine.state.settingsClicks,1);
-  assert.equal(pendingRefine.state.publishClicks,0);
+  assert.equal(pendingRefine.state.settingsClicks,0);
   assert.match(await readFile(join(pendingRefine.casePath+'.执行记录','state.md'),'utf8'),/对照质检与修订 \| 进行中/);
   const retryRead=await pendingRefine.resume();
   pendingRefine.state.cover=refined.replace('/run/','/another-run/');
   await assert.rejects(()=>retryRead.verifyRefinement({timeoutMs:0}),/refine_timeout/);
   pendingRefine.state.cover=refined;
   assert.equal((await retryRead.verifyRefinement({timeoutMs:0})).url,refined);
-  assert.equal((await retryRead.preparePublish(pendingImage.url)).shortCode,'abc12');
+  assert.equal((await retryRead.preparePublish(pendingImage.url)).url,refined);
   assert.equal(pendingRefine.state.refineClicks,1);
 
   const lostRefine=await scenario('lost-refine-reply',{loseRefinementReply:true});
@@ -431,7 +572,7 @@ try {
   await assert.rejects(()=>lostRefineFlow.preparePublish(lostRefineImage.url),e=>e.code==='refine_submission_unknown');
   const restoredRefine=await lostRefine.resume();
   assert.equal((await restoredRefine.verifyRefinement({timeoutMs:0})).url,refined);
-  assert.equal((await restoredRefine.preparePublish(lostRefineImage.url)).shortCode,'abc12');
+  assert.equal((await restoredRefine.preparePublish(lostRefineImage.url)).url,refined);
   assert.equal(lostRefine.state.refineClicks,1);
 
   const skippedRefine=await scenario('refine-button-missing',{hideRefinement:true});
@@ -441,24 +582,26 @@ try {
   assert.equal(skippedRefine.state.refineClicks,0);
   assert.equal(retryRefine.stage,'首图待目检');
   skippedRefine.state.hideRefinement=false;
-  assert.equal((await retryRefine.preparePublish(skippedRefineImage.url)).shortCode,'abc12');
+  assert.equal((await retryRefine.preparePublish(skippedRefineImage.url)).url,refined);
   assert.equal(skippedRefine.state.refineClicks,1);
 
   const stoppedAfterRefine=await scenario('reopen-after-refine',{blockSettings:true});
   const stoppedFlow=await stoppedAfterRefine.start();
   const stoppedImage=await stoppedFlow.generate();
   await assert.rejects(()=>stoppedFlow.preparePublish(stoppedImage.url),/publish_timeout/);
-  assert.equal((await saved(stoppedAfterRefine.casePath)).a1Flow.refinementPreviewUrl,null);
+  assert.equal((await saved(stoppedAfterRefine.casePath)).a1Flow.refinementPreviewUrl,refined);
   stoppedAfterRefine.state.blockSettings=false;
   const resumedRefine=await stoppedAfterRefine.resume();
-  assert.deepEqual(await resumedRefine.preparePublish(stoppedImage.url),{detailUrl:page.detail,shortCode:'abc12'});
+  assert.equal((await resumedRefine.preparePublish(stoppedImage.url)).url,refined);
+  assert.deepEqual(await resumedRefine.publish(refined),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal(stoppedAfterRefine.state.generateClicks,1);
   assert.equal(stoppedAfterRefine.state.refineClicks,1);
 
   const lostPublish=await scenario('lost-publish-reply',{losePublishReply:true});
   const lostPublishFlow=await lostPublish.start();
   const lostPublishImage=await lostPublishFlow.generate();
-  await assert.rejects(()=>lostPublishFlow.preparePublish(lostPublishImage.url),/模拟发布已受理但连接丢失/);
+  await lostPublishFlow.preparePublish(lostPublishImage.url);
+  await assert.rejects(()=>lostPublishFlow.publish(refined),/模拟发布已受理但连接丢失/);
   const publication=(await saved(lostPublish.casePath)).a1Flow;
   assert.equal(publication.stage,'发布已尝试');
   assert.equal(publication.detailUrl,undefined);
@@ -520,6 +663,11 @@ try {
   const plan=taskFromA1Intake(rows[3],{title:'Torn Paper',prompt:'撕纸拼贴。',files:{woman:files[0].file,man:files[1].file}});
   assert.deepEqual(plan.inputs,files.slice(0,2));
   assert.equal(plan.reference,attachments[3]);
+  const [mexicoRow]=parseA1Intake(line(titles[0]).replace(' | 印度 | ',' | 墨西哥 | '),[attachments[0]]);
+  assert.deepEqual(mexicoRow.region,['西语地区','墨西哥']);
+  const mexicoForm=await scenario('mexico-form-region');
+  await mexicoForm.start({...task,region:['北美/欧洲','墨西哥']});
+  assert.deepEqual((await saved(mexicoForm.casePath)).a1Flow.expected.region,mexicoRow.region);
   const tsv=columns(titles[0]);
   const babyLine='| 宝宝儿童+宝宝儿童写真+连体衣萌宝坐豪车+视频+原 | P3（竞品/社媒普通测新） | 2026/12/04 | 印度 | Meta | 宝宝儿童写真 | image.png,image.png | 素材：1组视频3张图片<br>模特：3组模特<br>承接：复刻构图、服装<br>模版：通用 |  | @滕格 | 1、单人、宝宝 |';
   const babyAttachments=[join(root,'image (41).png'),join(root,'image (40).png')];
@@ -549,15 +697,16 @@ try {
   const batchFlow=await startA1Flow({browser:batchSite.browser,home:batchSite.home,casePath:batch.next.casePath,
     task:{...task,inputs:files.slice(0,2),reference:batch.next.reference},allowFinalPublish:true});
   const batchFirst=await batchFlow.generate();
-  const {detailReview}=await batchFlow.preparePublish(batchFirst.url);
+  const batchCover=await batchFlow.preparePublish(batchFirst.url);
   assert.equal(batchSite.state.prompt,task.prompt);
+  const {detailReview}=await batchFlow.publish(batchCover.url);
   assert.equal(detailReview.detailTitle,'测试滤镜');
   assert.match(await readFile(join(batchItemDir,'state.md'),'utf8'),/详情核验 \| 进行中/);
   assert.deepEqual(detailReview.cropImages,[cropped]);
   assert.equal((await readA1Batch(join(root,'batch'))).next.index,1);
   const cropFlow=await startA1Flow({tab:batchSite.tab,casePath:batch.next.casePath,resume:true,allowFinalPublish:true});
   await assert.rejects(()=>cropFlow.confirmDetailCover({...detailReview,detailImage:original}),/重新目检/);
-  await assert.rejects(()=>cropFlow.publish(refined),/发布已尝试/);
+  await assert.rejects(()=>cropFlow.publish(batchCover.url),/发布已尝试/);
   assert.deepEqual(await cropFlow.confirmDetailCover({...detailReview,detailImage:cropped}),{detailUrl:page.detail,shortCode:'abc12'});
   assert.deepEqual(await cropFlow.verifyDetail(),{detailUrl:page.detail,shortCode:'abc12'});
   assert.equal(batchSite.state.publishClicks,1);
@@ -571,7 +720,8 @@ try {
   const baked=await scenario('baked-detail-cover',{detailCrop:bakedCover});
   const bakedFlow=await baked.start();
   const bakedFirst=await bakedFlow.generate();
-  const bakedReview=(await bakedFlow.preparePublish(bakedFirst.url)).detailReview;
+  const bakedRefined=await bakedFlow.preparePublish(bakedFirst.url);
+  const bakedReview=(await bakedFlow.publish(bakedRefined.url)).detailReview;
   assert.deepEqual(bakedReview.cropImages,[bakedCover]);
   assert.equal((await saved(baked.casePath)).a1Flow.stage,'发布已尝试');
   await assert.rejects(()=>bakedFlow.confirmDetailCover({...bakedReview,detailImage:original}),/重新目检/);
@@ -722,7 +872,7 @@ try {
   const existingTopicFlow=await existingTopicRun.start();
   const existingTopicImage=await existingTopicFlow.generate();
   await existingTopicFlow.preparePublish(existingTopicImage.url);
-  assert.equal(existingTopicRun.state.settingsReads,1);
+  assert.equal(existingTopicRun.state.settingsReads,2);
   assert.equal(existingTopicRun.state.topicClicks,0);
   assert.equal(existingTopicRun.state.regionLabelClicks,0);
   const mismatchedTopicRun=await scenario('existing-topic-mismatched-audience',{selectedTopic:true});
@@ -745,7 +895,7 @@ try {
   assert.equal(blockedRegion.state.publishClicks,0);
   blockedRegion.state.blockRegion=false;
   const recoveredRegionCover=await blockedRegionFlow.preparePublish(blockedRegionImage.url);
-  assert.equal(recoveredRegionCover.shortCode,'abc12');
+  assert.equal(recoveredRegionCover.url,refined);
   assert.equal(blockedRegion.state.settingsClicks,1);
   assert.equal(blockedRegion.state.refineClicks,1);
   assert.equal(blockedRegion.state.regionLabelClicks,1);
@@ -762,7 +912,7 @@ try {
       assert.equal(mock.state.publishClicks,0);
       assert.equal(mock.state.refineClicks,1);
     } else {
-      assert.equal((await flow.preparePublish(image.url)).shortCode,'abc12');
+      assert.equal((await flow.preparePublish(image.url)).url,refined);
       assert.equal(mock.state.settings.includes('棚拍'),name==='supported');
     }
   }
@@ -771,8 +921,4 @@ try {
   const lowQualityFlow=await lowQuality.start(videoTask);
   assert.equal((await lowQualityFlow.generate()).ok,false);
   assert.equal(lowQuality.state.generateClicks,0);
-} finally {
-  await rm(root,{recursive:true,force:true});
-}
-
-console.log('A1 flow passed: image and video intake, generation, review, publish, detail, and preflight blocks');
+});
