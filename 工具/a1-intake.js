@@ -4,8 +4,16 @@ import {initializeA1RunRecords} from './a1-run-records.js';
 
 const audiences = new Set(['亲子家庭','宝宝儿童','单人男性','单人女性','情侣','朋友','单人通用']);
 const audienceAliases = new Map([['家庭','亲子家庭']]);
+const regionGroups = new Map([['印度','南亚'],['巴西','拉美'],['墨西哥','西语地区']]);
 export function normalizeA1Audience(value) {
   return audienceAliases.get(value) ?? value;
+}
+
+export function resolveA1Region(region, country) {
+  if (Array.isArray(region) && region.length===2 && region[1]==='墨西哥') {
+    return [regionGroups.get('墨西哥'),'墨西哥'];
+  }
+  return region===undefined && regionGroups.has(country) ? [regionGroups.get(country),country] : region;
 }
 const columnFields = ['priority','projectDate','country','channel','sheetTheme','referenceLabel','brief'];
 const shortColumns = [1,2,3,4,5,6,7];
@@ -107,8 +115,8 @@ export function parseA1Intake(source, attachments=[]) {
     }
     if (!row.topic) row.issues.push('缺少核心选题名称');
     if (!row.country) row.issues.push('缺少项目国家');
-    if (row.country==='印度') row.region=['南亚','印度'];
-    if (row.country==='巴西') row.region=['拉美','巴西'];
+    const region=resolveA1Region(undefined,row.country);
+    if (region) row.region=region;
     if (videoLayout && cells[17]) {
       const size=cells[17].replace(/\s/g,'');
       if (/^[1-9]\d*:[1-9]\d*$/.test(size)) row.size=size;
@@ -192,6 +200,7 @@ export function taskFromA1Intake(row,{title,finalTitle=title,prompt,videoPrompt,
   if (row.issues.length) throw Error(`第 ${row.index} 行：${row.issues.join('，')}`);
   const inputs=row.inputs.map(({name})=>({name,file:files?.[name]}));
   if (inputs.some(({file})=>typeof file!=='string' || !isAbsolute(file))) throw Error('请按本行槽位名称绑定已核对的试拍图');
+  region=resolveA1Region(region,row.country);
   if (!region) throw Error(`请在 A1 中核对「${row.country}」的地区路径`);
   const video=row.video && {prompt:videoPrompt,durationSeconds:row.video.durationSeconds,
     ...(referencePlan && {referencePlan})};

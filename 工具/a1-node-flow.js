@@ -1,6 +1,6 @@
 import {access, open, readFile, rename, unlink, writeFile} from 'node:fs/promises';
 import {dirname, isAbsolute, join} from 'node:path';
-import {taskFromA1Intake} from './a1-intake.js';
+import {resolveA1Region, taskFromA1Intake} from './a1-intake.js';
 import {readControl, sameCoverResource, waitForState} from './a1-ui.js';
 import {prepareVideoComparison, validateVideoReferencePlan, validateVideoReview, readPublishValues} from './a1-video-review.js';
 import {createA1RunRecords, recordsDirectory} from './a1-run-records.js';
@@ -165,6 +165,7 @@ export async function startA1NodeFlow({
     validateA1VideoPrompt(config.prompt, config.inputs);
     await Promise.all([config.reference,...config.inputs.map(input => input.file)].map(file=>access(file)));
     const next = state ?? {task:{...config,title},versions:[],uploads:{},stage:'创建草稿待核验'};
+    next.task.region=resolveA1Region(config.region,record.intake?.country);
     if (!tab) {
       if (!browser || !home) throw Error('需要已绑定的 A1 首页');
       const before = new Set((await browser.tabs.list()).map(item=>item.id));
@@ -572,7 +573,8 @@ export async function startA1NodeFlow({
 
   async function preparePublish(state, asset) {
     if (await tab.url()!==state.draftUrl) throw Error('当前标签与案例草稿不符');
-    const {topic,region,audience,theme,topicMode}=state.task;
+    const {topic,audience,theme,topicMode}=state.task;
+    const region=resolveA1Region(state.task.region);
     if (!topic?.trim() || !audience?.trim() || !Array.isArray(region) || region.length!==2) {
       throw Error('发布缺少选题、受众或两级地区');
     }
@@ -611,6 +613,7 @@ export async function startA1NodeFlow({
       await country.click(timeout);
       await confirmValue(visible(q.locator('[role=combobox].cascader-tEMA')),expectedRegion);
     }
+    state.task.region=region;
     const yes=q.getByRole('radio',{name:'是',exact:true});
     if (!await yes.evaluate(element=>element.checked)) throw Error('请核对「是否为选题滤镜」');
     if (!selected.includes(topic)) {

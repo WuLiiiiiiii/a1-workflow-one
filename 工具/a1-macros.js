@@ -271,7 +271,7 @@ export function createA1Macros({tab, ui, expectedGeneration, generationAttempt})
             throw error;
           }
           await ui.recordGenerationSubmitted?.();
-          if(submitOnly) return {状态:expectedGeneration?.video ? '已点击生成，待确认成片' : '已点击生成，待确认出图'};
+          if(submitOnly) return {状态:expectedGeneration?.video || expectedGeneration?.dance ? '已点击生成，待确认成片' : '已点击生成，待确认出图'};
           return await waitGeneration(submission);
         } finally { checkingGeneration=false; }
       });

@@ -5,7 +5,7 @@ import {createA1Macros} from './a1-macros.js';
 import {a1InputRolePattern, createA1Inputs} from './a1-inputs.js';
 import {reconcileA1Record, writeA1State} from './a1-state.js';
 import {createA1RunRecords} from './a1-run-records.js';
-import {normalizeA1Audience, normalizeA1Topic} from './a1-intake.js';
+import {normalizeA1Audience, normalizeA1Topic, resolveA1Region} from './a1-intake.js';
 import {validateVideoReferencePlan, validateVideoReview, readPublishValues} from './a1-video-review.js';
 import {validateA1PromptSize} from './a1-prompt.js';
 
@@ -36,6 +36,10 @@ function normalizeVideoPrompt(text) {
   return typeof text==='string' ? text.replace(/\uFEFF/g,'').replace(/\r\n?/g,'\n').replace(/\n{3,}/g,'\n\n').trim() : '';
 }
 
+function normalizeDancePrompt(text) {
+  return text.replace(/\uFEFF$/,'').replace(/\r\n?/g,'\n');
+}
+
 function readVideos(nodes, coverArea) {
   const videos=coverArea ? nodes.flatMap(node=>Array.from(node.parentElement.parentElement.querySelectorAll('video'))) : nodes;
   return videos.map(video=>({
@@ -64,6 +68,14 @@ async function validatedTask(task, intake) {
   if (!topic) throw Error('缺少核心选题名称');
   if (!/^[\x20-\x7e]+$/.test(title) || !/[A-Za-z]/.test(title)) throw Error('生图标题须使用英文');
   let video;
+  if (task.dance!==undefined) {
+    if (task.video!==undefined) throw Error('同一任务只能选择一种视频制作方式');
+    if (![5,6,10,15].includes(task.dance?.durationSeconds) || !/\.mp4$/i.test(task.reference) ||
+        (task.dance.mode!==undefined && !['all','15'].includes(task.dance.mode)) ||
+        (task.dance.durationSeconds===6 && task.dance.mode!=='all')) {
+      throw Error('舞蹈任务需提供本地 MP4 和 5、6、10 或 15 秒的承接时长；6 秒请提供已裁切的参考并选 All');
+    }
+  }
   if (task.video!==undefined) {
     const {prompt,durationSeconds}=task.video ?? {};
     if (typeof prompt!=='string' || !normalizeVideoPrompt(prompt) || !Number.isSafeInteger(durationSeconds) || durationSeconds<1) {
@@ -85,15 +97,16 @@ async function validatedTask(task, intake) {
       inputs.some(({name}, index) => name !== intake.inputs[index].name))) {
     throw Error('模特输入槽位与当前构图的承接标签不符');
   }
-  if (!Array.isArray(task.region) || task.region.length !== 2 || task.region.some(value => typeof value !== 'string' || !value.trim())) throw Error('请提供地区的两级页面标签');
+  const region=resolveA1Region(task.region,intake?.country);
+  if (!Array.isArray(region) || region.length !== 2 || region.some(value => typeof value !== 'string' || !value.trim())) throw Error('请提供地区的两级页面标签');
   if (!['existing','new','auto'].includes(task.topicMode)) throw Error('选题关联方式须为 existing、new 或 auto');
   if (!isAbsolute(task.reference)) throw Error('请绑定本次参考素材绝对路径');
   await Promise.all([access(task.reference), ...inputs.map(input=>access(input.file))]);
-  const prompt=(video ? normalizeVideoPrompt : normalizeImagePrompt)(task.prompt);
+  const prompt=task.dance ? task.prompt : (video ? normalizeVideoPrompt : normalizeImagePrompt)(task.prompt);
   if (!prompt) throw Error('缺少完整首帧或图片提示词');
   if (task.theme!=null && typeof task.theme!=='string') throw Error('主题标签须为页面显示的文字');
-  return {...task, title, finalTitle, topic, audience, prompt, theme:task.theme?.trim() || undefined,
-    inputs:inputs.map(({name,file})=>({name,file})), region:[...task.region], size,
+  return {...task, title, finalTitle, topic, audience, prompt, theme:task.dance ? '舞蹈' : task.theme?.trim() || undefined,
+    inputs:inputs.map(({name,file})=>({name,file})), region:[...region], size,
     ...(video && {video})};
 }
 
@@ -118,7 +131,7 @@ async function createDraft(browser, home) {
 }
 
 // 从 CUA 传入现有浏览器句柄。首次只创建一次，创建意图、原地址与发布意图写入同一案例。
-export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPublish=false,clickAt,getNativeTab,resume=false}) {
+export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPublish=false,clickAt,getNativeTab,resume=false,createDanceControls}) {
   const tracePath = dirname(casePath)+'/执行跟踪.jsonl';
   const runRecords=createA1RunRecords(casePath);
   const append = async event=>{
@@ -151,6 +164,13 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     record=await readCase();
     await runRecords.run('bindDraft',record.a1Flow?.stage,bindDraft);
   });
+  async function validateMode(task) {
+    const checked=await validatedTask(task,record.intake);
+    if (Boolean(checked.dance)!==Boolean(createDanceControls)) {
+      throw Error('请按案例类型选择舞蹈宏或普通表单宏');
+    }
+    return checked;
+  }
   async function bindDraft() {
     if (resume) {
       const reconciled=reconcileA1Record(record);
@@ -164,8 +184,12 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
         await append({event:'record_reconciled',stage:state.stage,source:'已有发布和最终字段记录'});
         await runRecords.checkpoint(state.stage);
       }
-      expected=await validatedTask(state.expected,record.intake);
+      expected=await validateMode(state.expected);
       const publishing=['发布已尝试','详情已核验'].includes(state.stage);
+      if (!publishing && expected.region[0]!==state.expected.region?.[0]) {
+        state.expected=expected;
+        state.publishSettings=null;
+      }
       const detailUrl=publishing ? state.detailUrl ?? draftDetail(state.draftUrl) : null;
       const savedUrl=detailUrl ?? state.draftUrl;
       if (!savedUrl && !tab) throw Error('曾尝试打开草稿，请先在 A1 确认原草稿再绑定');
@@ -194,7 +218,11 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     if (record.a1Flow || (record.detailUrl && record.shortCode)) {
       throw Error(`案例已有执行记录，请先续查 ${record.detailUrl || record.a1Flow?.draftUrl || '草稿列表'}，勿重复创建或发布`);
     }
-    expected=await validatedTask(task,record.intake);
+    expected=await validateMode(task);
+    if (expected.dance) {
+      expected.prompt=expected.prompt.replace(/^\s*(?:半身|单人|双人)[：:]\s*/, '');
+      if (!expected.prompt.trim()) throw Error('缺少舞蹈提示词正文');
+    }
     if (!tab && !(browser && home)) throw Error('请绑定 A1 浏览器及主页，或传入本次草稿标签');
     state={receivedAt:record.receivedAt ?? Date.now(),expected,stage:'任务已核对'};
     if (!tab) await save('创建草稿已尝试');
@@ -209,8 +237,13 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   const role = (name,text,root=q) => root.getByRole(name,{name:text,exact:typeof text==='string'});
   const click = factory => act(factory,{retryAfterInvocation:false});
   const text = label => q.getByText(label,{exact:true});
-  const title = () => q.getByPlaceholder('滤镜标题',{exact:true});
+  const title = () => q.getByPlaceholder('滤镜标题',{exact:true}).and(q.locator('input.arco-input'));
   const video = Boolean(expected.video);
+  const dance = Boolean(expected.dance);
+  const videoResult = video || dance;
+  const danceControls = createDanceControls?.({q,click,text,role,trace:append});
+  const danceReference = dance ? {file:expected.reference,durationSeconds:expected.dance.durationSeconds,
+    mode:expected.dance.mode} : null;
   const prompt = () => video
     ? q.locator('[class*=scroll-WW94] [data-slate-editor]').filter({visible:true})
     : q.locator('div[contenteditable=true]').and(q.getByRole('textbox'));
@@ -232,13 +265,13 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   const upload = name => inputs.upload(name);
   const preview = () => q.locator('img.gifImage-K0Qj').filter({visible:true});
   const videoPreview = () => q.locator('[class*=result_container-] video').filter({visible:true});
-  const videoMatchesTask = ({url,ready,width,height,durationSeconds}) => ready && videoResource.test(url) &&
-    height>width && width>0 && Math.abs(width/height-9/16)<0.02 &&
-    // A1's 6s preset repeatedly encodes 6.583333s (observed 2026-12-08).
-    // Retain the requested UI preset; allow only its bounded trailing padding.
-    durationSeconds!==null && Number.isFinite(durationSeconds) &&
-    durationSeconds>=expected.video.durationSeconds-0.5 &&
-    durationSeconds<=expected.video.durationSeconds+(expected.video.durationSeconds===6 ? 0.75 : 0.5);
+  const videoMatchesTask = ({url,ready,width,height,durationSeconds}) => {
+    const targetDuration=expected.video?.durationSeconds ?? expected.dance?.durationSeconds;
+    return ready && videoResource.test(url) && height>width && width>0 && Math.abs(width/height-9/16)<0.02 &&
+      Number.isFinite(durationSeconds) && (dance ? Math.round(durationSeconds)===targetDuration :
+        // A1's 6s preset repeatedly encodes 6.583333s (observed 2026-12-08).
+        durationSeconds>=targetDuration-0.5 && durationSeconds<=targetDuration+(targetDuration===6 ? 0.75 : 0.5));
+  };
   const readGenerationAssets = async () => (await videoPreview().evaluateAll(readVideos))
     .map(asset=>({...asset,ready:videoMatchesTask(asset)}));
   const panel = () => q.locator('.viewContainer-TIk6');
@@ -253,7 +286,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   }
   const assets = locator => locator.evaluateAll(nodes=>nodes.map(i=>({url:i.currentSrc||i.src,ready:i.complete&&i.naturalWidth>0,width:i.naturalWidth,height:i.naturalHeight})));
   const data = locator => locator.evaluate(readControl);
-  const normalizePrompt = video ? normalizeVideoPrompt : normalizeImagePrompt;
+  const normalizePrompt = dance ? normalizeDancePrompt : video ? normalizeVideoPrompt : normalizeImagePrompt;
   const readPrompt = async locator => normalizePrompt(await locator().evaluate(editor=>{
     // An empty Slate editor still renders a placeholder and an invisible caret.
     const placeholder=editor.querySelector('[data-slate-placeholder="true"]');
@@ -261,6 +294,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     return placeholder && !content ? '' : editor.innerText;
   }));
   const readGeneration = async () => {
+    if (dance) await danceControls.verify(danceReference,state.danceUpload);
     const slots=await inputs.names(expected.inputs.map(input=>input.name));
     return {title:await title().evaluate(e=>e.value),
       prompt:await readPrompt(prompt),
@@ -276,7 +310,9 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       return typeof member==='function' ? member.bind(target) : member;
     }}) : locator;
   };
-  const makeMacro=()=>createA1Macros({tab:traced,expectedGeneration:{...expected,inputs:Object.fromEntries(expected.inputs.map(({name,file})=>[name,file]))},
+  const makeMacro=()=>createA1Macros({tab:traced,expectedGeneration:{...expected,
+    prompt:dance ? normalizePrompt(expected.prompt) : expected.prompt,
+    inputs:Object.fromEntries(expected.inputs.map(({name,file})=>[name,file]))},
     ...(state.stage==='生成已尝试' && {generationAttempt:{
       url:draftUrl,before:state.generationBefore ?? [],
       firstClickAt:state.lastGenerationSubmittedAt ?? (state.generationNotInvoked ? state.generationIntentAt : undefined),
@@ -287,7 +323,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     }}),ui:{
     trace:append,readGeneration,result:preview,thumbnail,upload,generate:generateButton,refine:()=>role('button',/^精绘/),
     buttonSnapshot:async()=>({generate:await data(generateButton())}),
-    ...(video && {readGenerationAssets,resultTimeoutMs:240000}),
+    ...(videoResult && {readGenerationAssets,resultTimeoutMs:240000}),
     readGenerationSubmission:async()=>{
       const busy=(await assets(preview())).some(asset=>/^https:\/\/a1cdn\.a1\.art\/static\/image\/generating_animation\./i.test(asset.url));
       const button=await data(generateButton());
@@ -368,7 +404,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
 
   async function verifyGenerated(result) {
     if (!result.ok) return result;
-    if (video) {
+    if (videoResult) {
       const found=uniqueItem(await readGenerationAssets(),asset=>asset.ready &&
         result.关键字段.成品URL.some(url=>sameCoverResource(asset.url,url)),'本次生成视频');
       return recordVideo(found);
@@ -380,9 +416,13 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   }
   async function recordVideo({url,ready,width,height,durationSeconds}) {
     const asset={url,ready,width,height,durationSeconds};
+    await recordObservedGeneration();
+    if (dance) {
+      await save('舞蹈成片已核验',{baseVideo:url,videoResult:asset});
+      return asset;
+    }
     const versions=state.videoVersions ?? [];
     const version={...asset,prompt:expected.prompt,videoPrompt:expected.video.prompt,at:Date.now()};
-    await recordObservedGeneration();
     await save('成片待目检',{baseVideo:url,videoResult:asset,videoVersions:[...versions,version]});
     return asset;
   }
@@ -504,21 +544,39 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       await publishStep('选题搜索框',()=>act(search,{name:'选题搜索框',
         action:'fill',args:[expected.topic],waitForReady:true,retryAfterInvocation:false}));
       const escaped=expected.topic.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-      const existing=role('option',new RegExp(`^${escaped}(?: ID:|$)`));
+      const existing=role('option',new RegExp(`^${escaped}(?:\\s+ID:|$)`));
       const noData=text('暂无数据');
       const newOption=role('button',new RegExp(`新建选题「${escaped}」`)).filter({visible:true});
       const visibleExisting=existing.filter({visible:true});
       let emptySince=null;
-      const {matched}=await publishStep(`搜索选题 · ${expected.topic}`,()=>waitForState('topic',{timeoutMs:9000,probe:async()=>{
+      const {matched,topicId}=await publishStep(`搜索选题 · ${expected.topic}`,()=>waitForState('topic',{timeoutMs:9000,probe:async()=>{
         const count=await visibleExisting.count();
-        if (count>1) throw Error('有多条同名选题，请指定要关联的选题');
-        if (count===1) return {ok:true,matched:true};
+        if (!dance && count===1) return {ok:true,matched:true};
+        if (!dance && count>1) throw Error('有多条同名选题，请指定要关联的选题');
+        let incompatible=false;
+        if (dance && count>0) {
+          const options=await visibleExisting.evaluateAll(nodes=>nodes.map(node=>node.innerText.replace(/\s+/g,' ').trim()));
+          const parsed=options.map(label=>label.match(
+            /\bID:\s*(\d+)\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+(\S+)\s+受众\s+(.+?)(?:\s+主题\s+(.+))?$/))
+            .filter(Boolean);
+          const matching=parsed.filter(option=>option[3]===topicType && option[4]===expected.audience &&
+            option[5]===expected.theme).sort((a,b)=>b[2].localeCompare(a[2]));
+          if (matching.length && matching[0][2]===matching[1]?.[2]) {
+            throw Error('有多条同名选题，无法唯一匹配本次舞蹈选题');
+          }
+          if (matching.length) return {ok:true,matched:true,topicId:matching[0][1]};
+          if (parsed.length!==count) throw Error('无法核对现有舞蹈选题的属性');
+          if (expected.topicMode==='existing') throw Error('现有同名选题的类型、受众或舞蹈标签不符');
+          incompatible=true;
+        }
         const empty=expected.topicMode!=='existing' && await newOption.count()===1 &&
-          await noData.count()===1 && await noData.isVisible();
+          (incompatible || (await noData.count()===1 && await noData.isVisible()));
         emptySince=empty ? emptySince ?? Date.now() : null;
         return {ok:emptySince!==null && Date.now()-emptySince>=400,matched:false,count};
       }}));
-      if (matched) await clickPublish(`关联选题 · ${expected.topic}`,()=>visibleExisting);
+      if (matched) await clickPublish(`关联选题 · ${expected.topic}`,()=>topicId
+        ? role('option',new RegExp(`^${escaped}\\s+ID:\\s*${topicId}\\b`)).filter({visible:true})
+        : visibleExisting);
       else {
         if (!video && !allowFinalPublish) throw Error(`本次只留草稿，未新建选题「${expected.topic}」`);
         await clickPublish(`新建选题 · ${expected.topic}`,()=>newOption);
@@ -572,6 +630,14 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     await assertVideoReviewed(reviewedVideo);
     await openFinal();
     return state.videoResult;
+  }
+  async function assertDanceReady(url) {
+    const actual=await readGeneration();
+    if (actual.title!==expected.title || actual.prompt!==normalizePrompt(expected.prompt) ||
+        actual.size!==size || !(await readGenerationAssets()).some(asset=>asset.ready &&
+          asset.selected!=='false' && sameCoverResource(asset.url,url))) {
+      throw Error('舞蹈滤镜的提示词、参数或当前成片已变化');
+    }
   }
   async function verifyFinalVideo(approved) {
     const candidates=(await panel().locator('video').evaluateAll(readVideos)).filter(asset=>asset.url);
@@ -697,6 +763,13 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       const uploaded=await macro.prepareUpload(dirname(casePath),expected.inputs);
       if (!uploaded.ok) return uploaded;
       if (!video) await setRatio();
+      if (dance) {
+        await danceControls.configure(danceReference,state.danceUpload,danceUpload=>save(state.stage,{danceUpload}));
+        await waitForState('upload',{timeoutMs:10000,trace:append,probe:async()=>{
+          const button=await visibleMatch(generateButton()) ? await data(generateButton()) : null;
+          return {ok:!!button?.visible && !button.disabled};
+        }});
+      }
       if (state.stage!=='试拍已上传') {
         await save('试拍已上传');
       }
@@ -735,11 +808,12 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
       return submitGeneration(submitOnly);
     }),
     verifyRefinement:sequential('verifyRefinement',async({timeoutMs=resultCheckMs}={})=>{
-      if (video) throw Error('视频任务使用 verifyGeneration 核验成片');
+      if (videoResult) throw Error('视频任务使用 verifyGeneration 核验成片');
       await guard('精绘已尝试','发布设置已核对','精绘待目检');
       return readRefinement(timeoutMs);
     }),
     preparePublish:sequential('preparePublish',async (reviewedImage,{submitOnly=false,timeoutMs=resultCheckMs}={})=>{
+      if (dance) return publishAsset(reviewedImage);
       if (video) return prepareVideoPublish(reviewedImage);
       await guard('首图待目检','精绘已尝试','发布设置已核对','精绘待目检');
       if (!reviewedImage || !sameCoverResource(reviewedImage,state.baseImage)) throw Error('请先目检本次首图');
@@ -782,7 +856,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     publish:sequential('publish',publishAsset),
     verifyDetail:sequential('verifyDetail',verifyDetail),
     confirmDetailCover:sequential('confirmDetailCover',async({detailUrl,detailTitle,detailImage}={})=>{
-      if (video || !['发布已尝试','详情已核验'].includes(state.stage)) throw Error('仅已提交发布的图片支持裁剪封面核验');
+      if (videoResult || !['发布已尝试','详情已核验'].includes(state.stage)) throw Error('仅已提交发布的图片支持裁剪封面核验');
       const current=await readDetail(await detailPage());
       if (!current?.cropImages?.includes(detailImage) || current.detailUrl!==detailUrl || current.detailTitle!==detailTitle) {
         throw Error('详情或裁剪封面已有变化，请重新目检当前详情');
@@ -825,14 +899,15 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   };
   return flow;
   async function publishAsset(asset,checkedSettings) {
-    const readyStage=video ? '视频待发布' : '精绘待目检';
-    await guard(readyStage);
-    const approved=video ? state.baseVideo : state.refinedImage;
+    const readyStage=videoResult ? '视频待发布' : '精绘待目检';
+    await guard(readyStage,...(dance ? ['舞蹈成片已核验'] : []));
+    const approved=videoResult ? state.baseVideo : state.refinedImage;
     if (!allowFinalPublish) throw Error('本次未授权发布');
     if (!asset || !sameCoverResource(asset,approved)) throw Error('请使用本草稿当前的成品');
     if (video) await assertVideoReviewed(approved);
+    if (dance) await assertDanceReady(approved);
     await openFinal(checkedSettings);
-    const input=panel().getByPlaceholder('滤镜标题',{exact:true});
+    const input=finalTitleInput();
     await input.fill(expected.finalTitle);
     const finalButton=role('button','发布',panel());
     const description=panel().getByPlaceholder(/分享一下你对这个(?:图片|视频)的感受吧/);
@@ -900,12 +975,14 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
   async function openFinal(checkedSettings) {
     if (await finalTitleInput().isVisible()) return;
     const publishSettings=checkedSettings ?? await ensureSettings();
-    if (video) {
+    if (videoResult) {
       const {cover}=await waitForState('publish',{timeoutMs:15000,trace:append,probe:async()=>{
         const cover=await videoCover();
         return {ok:!!cover,cover};
       }});
-      if (state.stage==='成片待目检') await save('视频待发布',{publishSettings,videoCoverUrl:cover.url});
+      if (['成片待目检','舞蹈成片已核验'].includes(state.stage)) {
+        await save('视频待发布',{publishSettings,videoCoverUrl:cover.url});
+      }
     }
     await clickPublish('发布应用按钮',settingsButton);
     await waitPublish('最终发布面板',async()=>({ok:await visibleMatch(finalTitleInput())}));
@@ -940,7 +1017,7 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
     // 中文详情可能翻译标题。裁剪图还需短码与原草稿一致，且由助手目检。
     if (detailTitle!==expected.finalTitle && !sameDraftCode) return;
     const detail={detailUrl,shortCode,detailTitle};
-    if (video) {
+    if (videoResult) {
       const matching=(await q.locator('main video').filter({visible:true}).evaluateAll(readVideos))
         .find(asset=>videoMatchesTask(asset) && sameCoverResource(asset.url,state.baseVideo));
       return {...detail,detailVideo:matching?.url};
@@ -982,8 +1059,8 @@ export async function startA1Flow({browser,home,tab,casePath,task,allowFinalPubl
 
   async function saveVerifiedDetail(result,detailVerification) {
     const {detailUrl,shortCode,detailTitle,detailImage,detailVideo}=result;
-    await save('详情已核验',{publishedRevisionActive:false,detailUrl,shortCode,detailTitle,...(video ? {detailVideo} : {detailImage}),
+    await save('详情已核验',{publishedRevisionActive:false,detailUrl,shortCode,detailTitle,...(videoResult ? {detailVideo} : {detailImage}),
       detailVerification,detailReview:null,publishedVerifiedAt:state.publishedVerifiedAt ?? Date.now(),detailCheckedAt:Date.now()});
-    return {detailUrl,shortCode};
+    return {detailUrl,shortCode,...(dance && {prompt:expected.prompt})};
   }
 }
